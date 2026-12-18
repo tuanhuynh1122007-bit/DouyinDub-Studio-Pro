@@ -1,0 +1,35 @@
+# Python
+backend/.venv/
+.venv/
+**/__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+
+# Runtime data, media renders, cookies & API settings
+data/
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.mp3
+*.wav
+*.log
+*.tmp
+.env
+.env.*
+
+# OS / Editor / Scratch
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+nul
