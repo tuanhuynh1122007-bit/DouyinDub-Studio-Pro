@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   Eye,
   EyeOff,
@@ -12,8 +12,12 @@ import {
   Volume2,
 } from 'lucide-react'
 import { api } from '../api/client'
+import {
+  buildManualSubtitlePositionPatch,
+  resolveSingleVoiceParams,
+} from '../utils/controlPanelHelpers'
 
-export default function ControlPanel({
+function ControlPanel({
   project,
   presets,
   selectedBoxId,
@@ -32,9 +36,17 @@ export default function ControlPanel({
   }
   const [previewLoadingKey, setPreviewLoadingKey] = useState('')
   const [detecting, setDetecting] = useState(false)
-  const [singlePitch, setSinglePitch] = useState(0)
-  const [singleRate, setSingleRate] = useState(0)
   const previewAudioRef = useRef(null)
+  const previewBlobUrlRef = useRef('')
+
+  useEffect(() => {
+    return () => {
+      if (previewBlobUrlRef.current) {
+        URL.revokeObjectURL(previewBlobUrlRef.current)
+        previewBlobUrlRef.current = ''
+      }
+    }
+  }, [])
 
   if (!project) {
     return (
@@ -72,6 +84,10 @@ export default function ControlPanel({
         pitchHz: customPitch ?? p.pitch_hz,
         ratePct: customRate ?? p.rate_pct,
       })
+      if (previewBlobUrlRef.current) {
+        URL.revokeObjectURL(previewBlobUrlRef.current)
+      }
+      previewBlobUrlRef.current = url
       if (previewAudioRef.current) {
         previewAudioRef.current.src = url
         await previewAudioRef.current.play()
@@ -83,22 +99,19 @@ export default function ControlPanel({
     }
   }
 
-  // Single-voice controls derived from audio_mix
-  const singlePresetId =
-    mix.single_preset ||
-    (mix.dub_mode === 'single' ? mix.default_male_preset : null) ||
-    'male_natural'
-  const activeSinglePreset = presets.find((x) => x.id === singlePresetId) || presets[0]
-  const effectiveSinglePitch = mix.single_pitch_hz ?? singlePitch ?? activeSinglePreset?.pitch_hz ?? 0
-  const effectiveSingleRate = mix.single_rate_pct ?? singleRate ?? activeSinglePreset?.rate_pct ?? 0
+  // Single-voice controls derived cleanly from audio_mix & preset defaults
+  const {
+    presetId: singlePresetId,
+    activePreset: activeSinglePreset,
+    pitchHz: effectiveSinglePitch,
+    ratePct: effectiveSingleRate,
+  } = resolveSingleVoiceParams(mix, presets)
 
   const applySingleVoiceConfig = (presetId, customPitch = null, customRate = null) => {
     const preset = presets.find((x) => x.id === presetId) || presets[0]
     if (!preset) return
     const pHz = customPitch !== null ? customPitch : preset.pitch_hz
     const rPct = customRate !== null ? customRate : preset.rate_pct
-    setSinglePitch(pHz)
-    setSingleRate(rPct)
     const nextSegs = (project.segments || []).map((s) => ({
       ...s,
       gender: preset.gender,
@@ -939,10 +952,15 @@ export default function ControlPanel({
                     key={opt.label}
                     type="button"
                     onClick={() =>
-                      updateSub({
-                        pos_y: opt.y,
-                        margin_v: Math.max(10, Math.min(800, Math.round((1 - opt.y) * (project.height || 1920)))),
-                      })
+                      updateSub(
+                        buildManualSubtitlePositionPatch({
+                          pos_y: opt.y,
+                          margin_v: Math.max(
+                            10,
+                            Math.min(800, Math.round((1 - opt.y) * (project.height || 1920)))
+                          ),
+                        })
+                      )
                     }
                     className="rounded border border-slate-700 bg-slate-900 py-1 text-[11px] font-medium text-slate-200 hover:border-indigo-500 hover:bg-indigo-600/20"
                   >
@@ -961,7 +979,9 @@ export default function ControlPanel({
                   <button
                     key={opt.val}
                     type="button"
-                    onClick={() => updateSub({ align: opt.val, pos_x: opt.x })}
+                    onClick={() =>
+                      updateSub(buildManualSubtitlePositionPatch({ align: opt.val, pos_x: opt.x }))
+                    }
                     className={`rounded border py-1 text-[11px] font-medium transition ${
                       (sub.align || 'center') === opt.val
                         ? 'border-indigo-500 bg-indigo-600/25 text-indigo-200'
@@ -993,10 +1013,12 @@ export default function ControlPanel({
                         value={Math.round(curY * 100)}
                         onChange={(e) => {
                           const ny = parseInt(e.target.value, 10) / 100
-                          updateSub({
-                            pos_y: Number(ny.toFixed(4)),
-                            margin_v: Math.max(10, Math.min(800, Math.round((1 - ny) * ph))),
-                          })
+                          updateSub(
+                            buildManualSubtitlePositionPatch({
+                              pos_y: Number(ny.toFixed(4)),
+                              margin_v: Math.max(10, Math.min(800, Math.round((1 - ny) * ph))),
+                            })
+                          )
                         }}
                         className="w-full"
                       />
@@ -1015,7 +1037,9 @@ export default function ControlPanel({
                         value={Math.round(curX * 100)}
                         onChange={(e) => {
                           const nx = parseInt(e.target.value, 10) / 100
-                          updateSub({ pos_x: Number(nx.toFixed(4)) })
+                          updateSub(
+                            buildManualSubtitlePositionPatch({ pos_x: Number(nx.toFixed(4)) })
+                          )
                         }}
                         className="w-full"
                       />
@@ -1030,3 +1054,5 @@ export default function ControlPanel({
     </aside>
   )
 }
+
+export default React.memo(ControlPanel)

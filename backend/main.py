@@ -20,6 +20,7 @@ from config import (
     get_project_dir,
     get_subprocess_env,
     load_settings,
+    resolve_project_file,
     save_settings,
 )
 from models.schemas import (
@@ -48,14 +49,58 @@ from services.voice_presets import list_presets, preview_voice
 
 app = FastAPI(title="DouyinDub Studio Pro API", version="1.0.0")
 
+LOCAL_CORS_ORIGINS = [
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=LOCAL_CORS_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "Content-Disposition"],
 )
+
+
+def _safe_project_dir(project_id: str, create: bool = False) -> Path:
+    try:
+        return get_project_dir(project_id, create=create)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+def _safe_project_file(project_dir: Path, rel_path: str) -> Path:
+    try:
+        return resolve_project_file(project_dir, rel_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+def _load_project_or_http(project_id: str) -> Project:
+    try:
+        return job_manager.load_project(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Không tìm thấy dự án.")
+
+
+def _validate_project_media_paths(project_dir: Path, payload: Project) -> None:
+    for field_val in (
+        payload.source_video_file,
+        payload.dub_preview_file,
+        payload.output_video_file,
+        payload.thumbnail_file,
+    ):
+        if field_val:
+            _safe_project_file(project_dir, field_val)
+    for seg in payload.segments:
+        if seg.tts_file:
+            _safe_project_file(project_dir, seg.tts_file)
 
 
 # ---------------------------------------------------------------------------
@@ -207,22 +252,23 @@ def list_projects():
 
 @app.get("/api/projects/{project_id}")
 def get_project(project_id: str):
-    try:
-        return job_manager.load_project(project_id)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Không tìm thấy dự án.")
+    return _load_project_or_http(project_id)
 
 
 @app.put("/api/projects/{project_id}")
 def save_project(project_id: str, payload: Project):
+    pdir = _safe_project_dir(project_id, create=False)
+    if not (pdir / "project.json").exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy dự án.")
     if payload.id != project_id:
         payload.id = project_id
+    _validate_project_media_paths(pdir, payload)
     return job_manager.save_project(payload)
 
 
 @app.delete("/api/projects/{project_id}")
 def delete_project(project_id: str):
-    pdir = get_project_dir(project_id)
+    pdir = _safe_project_dir(project_id, create=False)
     if pdir.exists():
         shutil.rmtree(pdir, ignore_errors=True)
     return {"ok": True}
@@ -235,36 +281,41 @@ def import_from_url(req: ImportUrlRequest):
     job = job_manager.create_job("import_url", project_id=project_id, step="Đang phân tích & tải video...")
 
     def _task(log):
-        job_manager.update_job(job.id, progress=15, step="Đang tải video không logo...")
-        res = download_video_from_url(req.url_or_text, project_dir, log)
-        meta = res["meta"]
-        project = Project(
-            id=project_id,
-            title=req.title or res["title"],
-            source_url=res["url"],
-            platform=res["platform"],
-            width=meta["width"],
-            height=meta["height"],
-            fps=meta["fps"],
-            duration=meta["duration"],
-            has_audio=meta["has_audio"],
-            thumbnail_file=res["thumbnail_file"],
-            blur_boxes=[
-                BlurBox(
-                    id=uuid.uuid4().hex[:8],
-                    name="Che phụ đề đáy",
-                    enabled=False,
-                    mode="boxblur",
-                    x=0.06,
-                    y=0.76,
-                    w=0.88,
-                    h=0.11,
-                    strength=22,
-                )
-            ],
-        )
-        job_manager.save_project(project)
-        return {"project_id": project.id, "project": project.model_dump()}
+        try:
+            job_manager.update_job(job.id, progress=15, step="Đang tải video không logo...")
+            res = download_video_from_url(req.url_or_text, project_dir, log)
+            meta = res["meta"]
+            project = Project(
+                id=project_id,
+                title=req.title or res["title"],
+                source_url=res["url"],
+                platform=res["platform"],
+                width=meta["width"],
+                height=meta["height"],
+                fps=meta["fps"],
+                duration=meta["duration"],
+                has_audio=meta["has_audio"],
+                thumbnail_file=res["thumbnail_file"],
+                blur_boxes=[
+                    BlurBox(
+                        id=uuid.uuid4().hex[:8],
+                        name="Che phụ đề đáy",
+                        enabled=False,
+                        mode="boxblur",
+                        x=0.06,
+                        y=0.76,
+                        w=0.88,
+                        h=0.11,
+                        strength=22,
+                    )
+                ],
+            )
+            job_manager.save_project(project)
+            return {"project_id": project.id, "project": project.model_dump()}
+        except Exception:
+            if not (project_dir / "project.json").exists():
+                shutil.rmtree(project_dir, ignore_errors=True)
+            raise
 
     job_manager.run_in_background(job.id, _task)
     return {"job_id": job.id, "project_id": project_id}
@@ -325,8 +376,8 @@ async def upload_local_video(file: UploadFile = File(...)):
 # ---------------------------------------------------------------------------
 @app.post("/api/projects/{project_id}/transcribe")
 def run_transcribe(project_id: str, req: TranscribeRequest):
-    project = job_manager.load_project(project_id)
-    project_dir = get_project_dir(project_id)
+    project = _load_project_or_http(project_id)
+    project_dir = _safe_project_dir(project_id, create=False)
     job = job_manager.create_job("transcribe", project_id=project_id, step="Đang chuẩn bị phân tích phụ đề & giọng nói...")
 
     def _task(log):
@@ -334,7 +385,7 @@ def run_transcribe(project_id: str, req: TranscribeRequest):
             job_manager.update_job(job.id, progress=pct, step=msg)
 
         wav_path = project_dir / "source_16k.wav"
-        video_path = project_dir / (project.source_video_file or "source.mp4")
+        video_path = _safe_project_file(project_dir, project.source_video_file or "source.mp4")
         if not video_path.exists():
             raise FileNotFoundError("Không tìm thấy source.mp4 trong dự án.")
 
@@ -383,6 +434,12 @@ def run_transcribe(project_id: str, req: TranscribeRequest):
         fresh = job_manager.load_project(project_id)
         fresh.language = detected_lang if detected_lang != "auto" else "zh"
         fresh.segments = analyzed
+        if fresh.dub_preview_file:
+            try:
+                _safe_project_file(project_dir, fresh.dub_preview_file).unlink(missing_ok=True)
+            except HTTPException:
+                pass
+            fresh.dub_preview_file = None
         job_manager.save_project(fresh)
         log(f"Hoàn tất tách {len(analyzed)} câu & gán giới tính giọng.")
         return {"project": fresh.model_dump()}
@@ -398,7 +455,7 @@ def get_translation_styles():
 
 @app.post("/api/projects/{project_id}/translate")
 def run_translate(project_id: str, req: TranslateRequest):
-    job_manager.load_project(project_id)
+    _load_project_or_http(project_id)
     job = job_manager.create_job("translate", project_id=project_id, step="Đang dịch sang tiếng Việt...")
 
     def _task(log):
@@ -427,7 +484,7 @@ def run_translate(project_id: str, req: TranslateRequest):
 
 @app.post("/api/projects/{project_id}/polish-subtitles")
 def polish_subtitles(project_id: str, req: PolishSubtitlesRequest):
-    project = job_manager.load_project(project_id)
+    project = _load_project_or_http(project_id)
     cfg = req.translation_config or project.translation_config
     project.translation_config = cfg
     target_ids = set(req.segment_ids) if req.segment_ids else None
@@ -446,11 +503,11 @@ def polish_subtitles(project_id: str, req: PolishSubtitlesRequest):
 
 @app.post("/api/projects/{project_id}/auto-detect-speakers")
 def auto_detect_speakers(project_id: str, req: AutoDetectSpeakersRequest):
-    project = job_manager.load_project(project_id)
-    project_dir = get_project_dir(project_id)
+    project = _load_project_or_http(project_id)
+    project_dir = _safe_project_dir(project_id, create=False)
     wav_path = project_dir / "source_16k.wav"
     if not wav_path.exists():
-        video_path = project_dir / (project.source_video_file or "source.mp4")
+        video_path = _safe_project_file(project_dir, project.source_video_file or "source.mp4")
         if not video_path.exists():
             raise HTTPException(status_code=404, detail="Không tìm thấy source.mp4.")
         extract_wav_16k(video_path, wav_path)
@@ -491,8 +548,8 @@ async def api_preview_voice(req: VoicePreviewRequest):
 
 @app.post("/api/projects/{project_id}/tts/generate-all")
 def run_generate_all_tts(project_id: str):
-    job_manager.load_project(project_id)
-    project_dir = get_project_dir(project_id)
+    _load_project_or_http(project_id)
+    project_dir = _safe_project_dir(project_id, create=False)
     job = job_manager.create_job("tts_all", project_id=project_id, step="Đang khởi tạo giọng lồng tiếng...")
 
     def _task(log):
@@ -513,9 +570,11 @@ def run_generate_all_tts(project_id: str):
 
 @app.post("/api/projects/{project_id}/tts/segment/{seg_id}")
 def run_regenerate_segment(project_id: str, seg_id: str, payload: Optional[Segment] = None):
-    project = job_manager.load_project(project_id)
-    project_dir = get_project_dir(project_id)
+    project = _load_project_or_http(project_id)
+    project_dir = _safe_project_dir(project_id, create=False)
     if payload is not None:
+        if payload.tts_file:
+            _safe_project_file(project_dir, payload.tts_file)
         for i, s in enumerate(project.segments):
             if s.id == seg_id:
                 project.segments[i] = payload
@@ -532,8 +591,8 @@ def run_regenerate_segment(project_id: str, seg_id: str, payload: Optional[Segme
 
 @app.post("/api/projects/{project_id}/render")
 def run_render(project_id: str):
-    job_manager.load_project(project_id)
-    project_dir = get_project_dir(project_id)
+    _load_project_or_http(project_id)
+    project_dir = _safe_project_dir(project_id, create=False)
     job = job_manager.create_job("render", project_id=project_id, step="Đang chuẩn bị render MP4...")
 
     def _task(log):
@@ -546,14 +605,23 @@ def run_render(project_id: str):
         fresh.output_video_file = out_name
         job_manager.save_project(fresh)
 
-        # Tự động chép bản thành phẩm vào thư mục Downloads của Windows
-        dl_dir = get_downloads_dir()
-        safe_title = re.sub(r'[<>:"/\\|?*]+', "_", fresh.title or "DouyinDub").strip(" ._")[:60] or "DouyinDub"
-        dl_path = dl_dir / f"{safe_title}_{fresh.id}_vi.mp4"
-        shutil.copyfile(project_dir / out_name, dl_path)
-        log(f"Đã lưu bản thành phẩm vào Downloads: {dl_path}")
+        # Tự động chép bản thành phẩm vào thư mục Downloads của Windows (không làm fail job nếu lỗi quyền/ổ đĩa)
+        downloads_file: Optional[str] = None
+        try:
+            dl_dir = get_downloads_dir()
+            safe_title = (
+                re.sub(r'[\x00-\x1f<>:"/\\|?*]+', "_", fresh.title or "DouyinDub")
+                .strip(" ._")[:60]
+                or "DouyinDub"
+            )
+            dl_path = dl_dir / f"{safe_title}_{fresh.id}_vi.mp4"
+            shutil.copyfile(project_dir / out_name, dl_path)
+            downloads_file = str(dl_path)
+            log(f"Đã lưu bản thành phẩm vào Downloads: {dl_path}")
+        except Exception as dl_exc:
+            log(f"Cảnh báo: Render xong nhưng không thể sao chép vào Downloads ({dl_exc}).")
 
-        return {"project": fresh.model_dump(), "output_file": out_name, "downloads_file": str(dl_path)}
+        return {"project": fresh.model_dump(), "output_file": out_name, "downloads_file": downloads_file}
 
     job_manager.run_in_background(job.id, _task)
     return {"job_id": job.id}
@@ -572,44 +640,49 @@ def get_job_status(job_id: str):
 # ---------------------------------------------------------------------------
 @app.get("/api/projects/{project_id}/source-video")
 def get_source_video(project_id: str, request: Request):
-    project = job_manager.load_project(project_id)
-    path = get_project_dir(project_id) / (project.source_video_file or "source.mp4")
+    project = _load_project_or_http(project_id)
+    pdir = _safe_project_dir(project_id, create=False)
+    path = _safe_project_file(pdir, project.source_video_file or "source.mp4")
     return stream_media_file(request, path, "video/mp4")
 
 
 @app.get("/api/projects/{project_id}/dub-preview")
 def get_dub_preview(project_id: str, request: Request):
-    project = job_manager.load_project(project_id)
+    project = _load_project_or_http(project_id)
+    pdir = _safe_project_dir(project_id, create=False)
     fname = project.dub_preview_file or "dub_preview.mp3"
-    path = get_project_dir(project_id) / fname
+    path = _safe_project_file(pdir, fname)
     return stream_media_file(request, path, "audio/mpeg")
 
 
 @app.get("/api/projects/{project_id}/segment-audio/{seg_id}")
 def get_segment_audio(project_id: str, seg_id: str, request: Request):
-    project = job_manager.load_project(project_id)
+    project = _load_project_or_http(project_id)
+    pdir = _safe_project_dir(project_id, create=False)
     seg = next((s for s in project.segments if s.id == seg_id), None)
     if not seg or not seg.tts_file:
         raise HTTPException(status_code=404, detail="Câu này chưa có file âm thanh TTS.")
-    path = get_project_dir(project_id) / seg.tts_file
+    path = _safe_project_file(pdir, seg.tts_file)
     return stream_media_file(request, path, "audio/mpeg")
 
 
 @app.get("/api/projects/{project_id}/output-video")
 def get_output_video(project_id: str, request: Request, download: int = 0):
-    project = job_manager.load_project(project_id)
+    project = _load_project_or_http(project_id)
+    pdir = _safe_project_dir(project_id, create=False)
     fname = project.output_video_file or "output.mp4"
-    path = get_project_dir(project_id) / fname
+    path = _safe_project_file(pdir, fname)
     dl_name = f"{re.sub(r'[^a-zA-Z0-9_-]+', '_', project.title)[:40] or 'douyindub'}_vi.mp4" if download else None
     return stream_media_file(request, path, "video/mp4", download_filename=dl_name)
 
 
 @app.get("/api/projects/{project_id}/thumbnail")
 def get_thumbnail(project_id: str):
-    project = job_manager.load_project(project_id)
+    project = _load_project_or_http(project_id)
+    pdir = _safe_project_dir(project_id, create=False)
     if not project.thumbnail_file:
         raise HTTPException(status_code=404, detail="No thumbnail")
-    path = get_project_dir(project_id) / project.thumbnail_file
+    path = _safe_project_file(pdir, project.thumbnail_file)
     if not path.exists():
         raise HTTPException(status_code=404, detail="No thumbnail")
     return FileResponse(str(path), media_type="image/jpeg")
@@ -617,7 +690,8 @@ def get_thumbnail(project_id: str):
 
 @app.post("/api/projects/{project_id}/open-folder")
 def open_project_folder(project_id: str):
-    pdir = get_project_dir(project_id)
+    _load_project_or_http(project_id)
+    pdir = _safe_project_dir(project_id, create=False)
     if os.name == "nt":
         out = pdir / "output.mp4"
         if out.exists():
@@ -651,7 +725,7 @@ def _srt_time_to_sec(ts: str) -> float:
 
 @app.get("/api/projects/{project_id}/export-srt")
 def export_srt(project_id: str):
-    project = job_manager.load_project(project_id)
+    project = _load_project_or_http(project_id)
     blocks: list[str] = []
     for idx, seg in enumerate(sorted(project.segments, key=lambda s: s.start), start=1):
         txt = (seg.vi_text or seg.source_text or "").strip()
@@ -667,7 +741,8 @@ def export_srt(project_id: str):
 
 @app.post("/api/projects/{project_id}/import-srt")
 def import_srt(project_id: str, req: ImportSrtRequest):
-    project = job_manager.load_project(project_id)
+    project = _load_project_or_http(project_id)
+    project_dir = _safe_project_dir(project_id, create=False)
     raw = req.srt_content.replace("\r\n", "\n").strip()
     entries = re.split(r"\n\s*\n", raw)
     parsed: list[tuple[float, float, str]] = []
@@ -711,6 +786,12 @@ def import_srt(project_id: str, req: ImportSrtRequest):
                 )
             )
         project.segments = new_segs
+        if project.dub_preview_file:
+            try:
+                _safe_project_file(project_dir, project.dub_preview_file).unlink(missing_ok=True)
+            except HTTPException:
+                pass
+            project.dub_preview_file = None
     else:
         for idx, (_, _, txt) in enumerate(parsed):
             if idx < len(project.segments):

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Eye,
   Maximize2,
@@ -11,6 +11,9 @@ import {
   VolumeX,
 } from 'lucide-react'
 import { mediaUrls } from '../api/client'
+import { createLiveAudioController } from '../utils/liveAudioGraph'
+import { computeSubtitleOverlayLayout } from '../utils/subtitleLayout'
+import { findActiveSegmentId } from '../utils/projectWorkflow'
 
 function formatClock(sec) {
   const s = Math.max(0, Number(sec) || 0)
@@ -50,16 +53,12 @@ export default function VideoCanvas({
   onUpdateSubtitleStyle,
   showSubtitleGuide,
   onUploadFile,
-  videoRefExternal,
-  currentTime,
-  onTimeUpdate,
-  isPlaying,
-  setIsPlaying,
+  playerApiRef,
+  onActiveSegmentChange,
   canvasExpanded,
   onToggleCanvasExpand,
 }) {
-  const internalVideoRef = useRef(null)
-  const videoRef = videoRefExternal || internalVideoRef
+  const videoRef = useRef(null)
   const dubAudioRef = useRef(null)
   const outerBoxRef = useRef(null)
   const stageRef = useRef(null)
@@ -69,22 +68,43 @@ export default function VideoCanvas({
   const [dragState, setDragState] = useState(null)
   const [subDragState, setSubDragState] = useState(null)
   const [dragOverUpload, setDragOverUpload] = useState(false)
+  const [currentTime, setCurrentTime] = useState(0)
+  const [isPlaying, setIsPlaying] = useState(false)
 
-  // Web Audio GainNodes for 0..200% volume & smooth auto-ducking
-  const audioCtxRef = useRef(null)
-  const origGainRef = useRef(null)
-  const dubGainRef = useRef(null)
-  const origSourceConnectedRef = useRef(false)
-  const dubSourceConnectedRef = useRef(false)
+  // Web Audio GainNode controller that cleanly tracks DOM element lifecycles
+  const audioCtrlRef = useRef(null)
+  if (!audioCtrlRef.current) {
+    audioCtrlRef.current = createLiveAudioController()
+  }
+
+  useEffect(() => {
+    const ctrl = audioCtrlRef.current
+    return () => {
+      ctrl?.dispose()
+    }
+  }, [])
 
   const hasDubPreview = Boolean(project?.dub_preview_file)
   const hasOutput = Boolean(project?.output_video_file)
+
+  useEffect(() => {
+    setCurrentTime(0)
+    setIsPlaying(false)
+    videoRef.current?.pause()
+    dubAudioRef.current?.pause()
+  }, [project?.id])
 
   useEffect(() => {
     if (!hasOutput && previewMode === 'output') {
       setPreviewMode('live')
     }
   }, [hasOutput, previewMode])
+
+  useEffect(() => {
+    setIsPlaying(false)
+    videoRef.current?.pause()
+    dubAudioRef.current?.pause()
+  }, [previewMode])
 
   // Track outer container size so the inner stage fills maximum space with exact aspect ratio
   useEffect(() => {
@@ -101,20 +121,20 @@ export default function VideoCanvas({
     return () => obs.disconnect()
   }, [project?.id, previewMode, canvasExpanded])
 
-  // 60fps currentTime sync while playing so subtitles appear and vanish immediately
+  // 60fps local currentTime sync while playing so subtitles appear and vanish immediately
   useEffect(() => {
     if (!isPlaying) return
     let rafId = 0
     const tick = () => {
       const v = videoRef.current
       if (v && !v.paused) {
-        onTimeUpdate(v.currentTime)
+        setCurrentTime(v.currentTime)
       }
       rafId = requestAnimationFrame(tick)
     }
     rafId = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(rafId)
-  }, [isPlaying, videoRef, onTimeUpdate])
+  }, [isPlaying])
 
   const stageSize = useMemo(() => {
     const pw = Math.max(16, project?.width || 1080)
@@ -128,44 +148,28 @@ export default function VideoCanvas({
     }
   }, [containerSize.width, containerSize.height, project?.width, project?.height])
 
-  const ensureAudioGraph = () => {
-    if (previewMode === 'output') return
-    try {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext
-      if (!AudioCtx) return
-      if (!audioCtxRef.current) {
-        audioCtxRef.current = new AudioCtx()
-      }
-      const ctx = audioCtxRef.current
-      if (ctx.state === 'suspended') {
-        ctx.resume().catch(() => {})
-      }
-      if (videoRef.current && !origSourceConnectedRef.current) {
-        const src = ctx.createMediaElementSource(videoRef.current)
-        const gain = ctx.createGain()
-        src.connect(gain).connect(ctx.destination)
-        origGainRef.current = gain
-        origSourceConnectedRef.current = true
-      }
-      if (dubAudioRef.current && !dubSourceConnectedRef.current) {
-        const src2 = ctx.createMediaElementSource(dubAudioRef.current)
-        const gain2 = ctx.createGain()
-        src2.connect(gain2).connect(ctx.destination)
-        dubGainRef.current = gain2
-        dubSourceConnectedRef.current = true
-      }
-    } catch {
-      // Fallback to element.volume
-    }
-  }
+  const ensureAudioGraph = useCallback(() => {
+    audioCtrlRef.current?.ensureConnected({
+      videoEl: videoRef.current,
+      dubAudioEl: dubAudioRef.current,
+      previewMode,
+    })
+  }, [previewMode])
 
   // Active segment at exact currentTime
+  const activeSegmentId = useMemo(
+    () => findActiveSegmentId(project?.segments, currentTime),
+    [project?.segments, currentTime]
+  )
+
   const activeSegment = useMemo(() => {
-    if (!project?.segments?.length) return null
-    return (
-      project.segments.find((s) => currentTime >= s.start && currentTime <= s.end) || null
-    )
-  }, [project?.segments, currentTime])
+    if (!activeSegmentId || !project?.segments?.length) return null
+    return project.segments.find((s) => s.id === activeSegmentId) || null
+  }, [project?.segments, activeSegmentId])
+
+  useEffect(() => {
+    onActiveSegmentChange?.(activeSegmentId)
+  }, [activeSegmentId, onActiveSegmentChange])
 
   // Is dub currently speaking (for live auto-ducking)?
   const isDubSpeaking = useMemo(() => {
@@ -177,41 +181,43 @@ export default function VideoCanvas({
     })
   }, [project?.segments, hasDubPreview, currentTime])
 
-  // Apply live audio mix volumes + auto-ducking
+  // Reconnect Web Audio graph cleanly when media elements mount/unmount (e.g. dub_preview generated)
   useEffect(() => {
-    const mix = project?.audio_mix
-    if (!mix) return
-
-    if (previewMode === 'output') {
-      if (origGainRef.current) origGainRef.current.gain.value = 1.0
-      else if (videoRef.current) videoRef.current.volume = 1.0
-      if (dubAudioRef.current) dubAudioRef.current.pause()
+    if (!project) {
+      audioCtrlRef.current?.ensureConnected({
+        videoEl: null,
+        dubAudioEl: null,
+        previewMode: 'live',
+      })
       return
     }
-
-    let origVol = Number(mix.original_volume ?? 0.22)
-    if (mix.auto_ducking && isDubSpeaking) {
-      origVol = origVol * Number(mix.ducking_level ?? 0.25)
+    if (isPlaying) {
+      ensureAudioGraph()
     }
-    const dubVol = Number(mix.dub_volume ?? 1.05)
+  }, [project, hasDubPreview, previewMode, isPlaying, ensureAudioGraph])
 
-    if (origGainRef.current) {
-      origGainRef.current.gain.setTargetAtTime(origVol, audioCtxRef.current?.currentTime || 0, 0.04)
-    } else if (videoRef.current) {
-      videoRef.current.volume = Math.max(0, Math.min(1, origVol))
-    }
+  // Apply live audio mix volumes + auto-ducking
+  useEffect(() => {
+    audioCtrlRef.current?.applyMix({
+      mix: project?.audio_mix,
+      isDubSpeaking,
+      previewMode,
+      videoEl: videoRef.current,
+      dubAudioEl: dubAudioRef.current,
+    })
+  }, [project?.audio_mix, isDubSpeaking, previewMode, hasDubPreview, project?.id])
 
-    if (dubGainRef.current) {
-      dubGainRef.current.gain.setTargetAtTime(dubVol, audioCtxRef.current?.currentTime || 0, 0.04)
-    } else if (dubAudioRef.current) {
-      dubAudioRef.current.volume = Math.max(0, Math.min(1, dubVol))
-    }
-  }, [project?.audio_mix, isDubSpeaking, previewMode])
-
-  const togglePlay = () => {
+  const togglePlay = useCallback(() => {
     const v = videoRef.current
     if (!v) return
     ensureAudioGraph()
+    audioCtrlRef.current?.applyMix({
+      mix: project?.audio_mix,
+      isDubSpeaking,
+      previewMode,
+      videoEl: v,
+      dubAudioEl: dubAudioRef.current,
+    })
     if (v.paused) {
       v.play().catch(() => {})
       if (previewMode === 'live' && hasDubPreview && dubAudioRef.current) {
@@ -226,10 +232,51 @@ export default function VideoCanvas({
       dubAudioRef.current?.pause()
       setIsPlaying(false)
     }
-  }
+  }, [ensureAudioGraph, hasDubPreview, isDubSpeaking, previewMode, project?.audio_mix])
+
+  const seekAndPlay = useCallback(
+    (startSec) => {
+      const v = videoRef.current
+      if (!v) return
+      ensureAudioGraph()
+      v.currentTime = startSec
+      if (dubAudioRef.current) {
+        dubAudioRef.current.currentTime = startSec
+      }
+      setCurrentTime(startSec)
+      audioCtrlRef.current?.applyMix({
+        mix: project?.audio_mix,
+        isDubSpeaking,
+        previewMode,
+        videoEl: v,
+        dubAudioEl: dubAudioRef.current,
+      })
+      v.play().catch(() => {})
+      if (previewMode === 'live' && hasDubPreview && dubAudioRef.current) {
+        dubAudioRef.current.play().catch(() => {})
+      }
+      setIsPlaying(true)
+    },
+    [ensureAudioGraph, hasDubPreview, isDubSpeaking, previewMode, project?.audio_mix]
+  )
+
+  useEffect(() => {
+    if (!playerApiRef) return
+    playerApiRef.current = { togglePlay, seekAndPlay }
+    return () => {
+      playerApiRef.current = null
+    }
+  }, [playerApiRef, togglePlay, seekAndPlay])
 
   const handleVideoPlay = () => {
     ensureAudioGraph()
+    audioCtrlRef.current?.applyMix({
+      mix: project?.audio_mix,
+      isDubSpeaking,
+      previewMode,
+      videoEl: videoRef.current,
+      dubAudioEl: dubAudioRef.current,
+    })
     setIsPlaying(true)
     if (previewMode === 'live' && hasDubPreview && dubAudioRef.current && videoRef.current) {
       if (Math.abs(dubAudioRef.current.currentTime - videoRef.current.currentTime) > 0.15) {
@@ -252,7 +299,7 @@ export default function VideoCanvas({
     if (dubAudioRef.current) {
       dubAudioRef.current.currentTime = t
     }
-    onTimeUpdate(t)
+    setCurrentTime(t)
   }
 
   useEffect(() => {
@@ -387,16 +434,8 @@ export default function VideoCanvas({
   const scaledFontPx = Math.max(11, Math.round((subStyle.font_size || 44) * scaleFactor))
   const scaledOutline = Math.max(1, Math.round((subStyle.outline_width || 3) * scaleFactor))
 
-  const posX = subStyle.pos_x ?? 0.5
-  const defaultPosY = Math.max(0.08, Math.min(0.95, 1.0 - (subStyle.margin_v || 140) / Math.max(1, project.height || 1920)))
-  const posY = subStyle.pos_y ?? defaultPosY
-  const subAlign = subStyle.align || 'center'
-  const alignTransform =
-    subAlign === 'left'
-      ? 'translate(0%, -50%)'
-      : subAlign === 'right'
-        ? 'translate(-100%, -50%)'
-        : 'translate(-50%, -50%)'
+  const subLayout = computeSubtitleOverlayLayout(subStyle, project.height)
+  const { posX, posY } = subLayout
 
   const activeText = (activeSegment?.vi_text || activeSegment?.source_text || '').trim()
   const displaySubText = activeText || (showSubtitleGuide ? 'Phụ đề mẫu (Kéo để đặt vị trí)' : '')
@@ -484,7 +523,6 @@ export default function VideoCanvas({
         >
           <video
             ref={videoRef}
-            key={videoSrc}
             src={videoSrc}
             playsInline
             onClick={togglePlay}
@@ -496,7 +534,7 @@ export default function VideoCanvas({
             }}
             onTimeUpdate={(e) => {
               const t = e.currentTarget.currentTime
-              onTimeUpdate(t)
+              setCurrentTime(t)
               if (
                 previewMode === 'live' &&
                 hasDubPreview &&
@@ -618,13 +656,7 @@ export default function VideoCanvas({
                   origY: posY,
                 })
               }}
-              style={{
-                left: `${posX * 100}%`,
-                top: `${posY * 100}%`,
-                transform: alignTransform,
-                maxWidth: '90%',
-                textAlign: subAlign,
-              }}
+              style={subLayout.style}
               title="Kéo trực tiếp để chỉnh vị trí phụ đề"
               className={`absolute z-20 cursor-move select-none rounded px-1.5 py-0.5 transition-shadow ${
                 subDragState || showSubtitleGuide

@@ -9,10 +9,11 @@ function formatDuration(sec) {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 }
 
-export default function ProjectSidebar({
+function ProjectSidebar({
   projects,
   activeProjectId,
   collapsed,
+  disabled = false,
   onToggleCollapse,
   onSelectProject,
   onDeleteProject,
@@ -55,7 +56,11 @@ export default function ProjectSidebar({
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+      <div
+        className={`flex-1 overflow-y-auto p-2 space-y-1.5 ${
+          disabled ? 'pointer-events-none opacity-60' : ''
+        }`}
+      >
         {projects.length === 0 ? (
           <div className="rounded-lg border border-dashed border-slate-800 p-4 text-center text-xs text-slate-500">
             Chưa có dự án nào. Hãy dán link Douyin hoặc tải MP4 ở phía trên.
@@ -66,7 +71,7 @@ export default function ProjectSidebar({
             return (
               <div
                 key={p.id}
-                onClick={() => onSelectProject(p.id)}
+                onClick={() => !disabled && onSelectProject(p.id)}
                 className={`group relative flex cursor-pointer gap-2.5 rounded-lg border p-2 transition ${
                   active
                     ? 'border-indigo-500/80 bg-indigo-950/40 shadow-sm'
@@ -114,7 +119,7 @@ export default function ProjectSidebar({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation()
-                    onDeleteProject(p.id)
+                    if (!disabled) onDeleteProject(p.id)
                   }}
                   className="absolute right-1.5 top-1.5 hidden rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-400 group-hover:block"
                   title="Xóa dự án"
@@ -129,3 +134,5 @@ export default function ProjectSidebar({
     </aside>
   )
 }
+
+export default React.memo(ProjectSidebar)

@@ -15,10 +15,11 @@ import {
 import { mediaUrls } from '../api/client'
 import { TRANSLATION_STYLE_PRESETS } from '../constants/translationStyles'
 
-export default function TopBar({
+function TopBar({
   project,
   health,
   jobState,
+  mediaVersion,
   sourceLang,
   setSourceLang,
   extractMode,
@@ -241,7 +242,7 @@ export default function TopBar({
           {project?.output_video_file && !isBusy && (
             <div className="flex items-center gap-1.5">
               <a
-                href={mediaUrls.outputVideo(project.id, true, Date.now())}
+                href={mediaUrls.outputVideo(project.id, true, mediaVersion)}
                 download
                 className="flex h-8 items-center gap-1.5 rounded-lg bg-emerald-600/20 border border-emerald-500/50 px-2.5 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-600/30"
               >
@@ -264,3 +265,5 @@ export default function TopBar({
     </header>
   )
 }
+
+export default React.memo(TopBar)

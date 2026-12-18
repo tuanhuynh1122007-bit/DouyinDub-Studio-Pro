@@ -23,7 +23,7 @@ class JobManager:
             return self._project_locks[project_id]
 
     def load_project(self, project_id: str) -> Project:
-        pfile = get_project_dir(project_id) / "project.json"
+        pfile = get_project_dir(project_id, create=False) / "project.json"
         if not pfile.exists():
             raise FileNotFoundError(f"Project {project_id} not found")
         raw = json.loads(pfile.read_text(encoding="utf-8"))
@@ -93,6 +93,14 @@ class JobManager:
         )
         with self._lock:
             self._jobs[job_id] = job
+            if len(self._jobs) > 200:
+                finished = [
+                    jid
+                    for jid, j in self._jobs.items()
+                    if j.status in ("completed", "failed")
+                ]
+                for old_id in finished[:-100]:
+                    self._jobs.pop(old_id, None)
         return job
 
     def get_job(self, job_id: str) -> Optional[JobStatus]:

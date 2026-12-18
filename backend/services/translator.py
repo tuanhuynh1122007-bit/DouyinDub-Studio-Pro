@@ -59,11 +59,27 @@ def _extract_json_array(raw: str) -> list[dict]:
             return data["items"]
     except Exception:
         pass
-    m = re.search(r"\[.*\]", text, re.S)
-    if m:
-        data = json.loads(m.group(0))
-        if isinstance(data, list):
-            return data
+
+    decoder = json.JSONDecoder()
+    fallback_list: Optional[list] = None
+    pos = 0
+    while True:
+        idx = text.find("[", pos)
+        if idx < 0:
+            break
+        try:
+            obj, _ = decoder.raw_decode(text, idx)
+            if isinstance(obj, list):
+                if any(isinstance(it, dict) and "id" in it for it in obj):
+                    return obj
+                if fallback_list is None:
+                    fallback_list = obj
+        except Exception:
+            pass
+        pos = idx + 1
+
+    if fallback_list is not None:
+        return fallback_list
     raise ValueError("Phản hồi LLM không đúng định dạng JSON mảng.")
 
 
@@ -515,6 +531,16 @@ def translate_segments(
             else:
                 res = _translate_batch_google_free(segments, batch, eff, source_language=source_language)
             translated_map.update(res)
+            if use_provider != "google_free":
+                missing = [s for s in batch if not (res.get(s.id) or "").strip()]
+                if missing:
+                    used_google_fallback = True
+                    if log:
+                        log(
+                            f"Lô {batch_num} thiếu {len(missing)}/{len(batch)} câu từ {use_provider} -> bổ sung bằng Google Dịch."
+                        )
+                    fb = _translate_batch_google_free(segments, missing, eff, source_language=source_language)
+                    translated_map.update(fb)
             if log:
                 log(f"Đã dịch xong lô {batch_num} ({len(res)}/{len(batch)} câu).")
         except Exception as exc:

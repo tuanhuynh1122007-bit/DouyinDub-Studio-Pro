@@ -249,15 +249,17 @@ def resolve_effective_pronouns(
     is_fantasy = detect_fantasy_context(title, merged_ctx, segs)
 
     raw_style = (cfg.style or "auto_smooth").strip()
+    user_hints = f"{cfg.first_person} {cfg.second_person} {cfg.person_noun}".lower()
+    has_fantasy_hint = bool(
+        re.search(r"(?<![-\w])(?:ta|ngươi|kẻ|bổn(?:\s+\w+)?|trẫm|tại\s+hạ|các\s+hạ)(?![-\w])", user_hints)
+    )
     if raw_style == "auto_smooth":
-        # Check if user manually typed overrides hinting fantasy (ta / ngươi)
-        user_hints = f"{cfg.first_person} {cfg.second_person} {cfg.person_noun}".lower()
-        if any(w in user_hints for w in ("ta", "ngươi", "kẻ", "bổn")):
-            base_style = "xuanhuan"
-        elif is_fantasy:
+        if has_fantasy_hint or is_fantasy:
             base_style = "xuanhuan"
         else:
             base_style = "modern_natural"
+    elif raw_style == "custom":
+        base_style = "xuanhuan" if (has_fantasy_hint or is_fantasy) else "modern_natural"
     elif raw_style in TRANSLATION_STYLE_PRESETS:
         base_style = raw_style
     else:
@@ -320,17 +322,21 @@ def _infer_line_overrides(source_text: str, eff: EffectivePronouns) -> tuple[str
 _PROTECTED_PATTERN = (
     r"\b(?:"
     r"bạn\s+(?:bè|thân|học|đời|đồng\s+hành|cũ|mới|tốt|gái|trai|hữu|hàng|đọc|nhậu|vàng|chí\s+cốt|tri\s+kỷ)"
-    r"|(?:tình|kết|làm|bầu|đôi|người|những\s+người|một\s+người)\s+bạn"
+    r"|(?:tình|kết|làm|bầu|đôi|người|những\s+người|một\s+người|thằng|con|đứa|nhỏ|nhóm|hội|đám)\s+bạn"
     r"|bạn\s+của\s+(?:tôi|ta|tao|mình|cậu|anh|em|chị|hắn|nàng|nó|họ|ông|bà)"
     r"|(?:vua|bề|làm)\s+tôi"
     r"|tôi\s+(?:luyện|tớ|đòi|đánh|vôi|thép|tinh)"
     r"|người\s+ta"
+    r"|(?:đất\s+nước|nước|quê|dân\s+tộc|ông\s+cha)\s+ta"
     r"|ta\s+thán"
+    r"|tao\s+nhã"
+    r"|(?:cái|đặt|gọi|ghi|biết|nhớ|quên|hỏi|xưng|mang|có)\s+tên\s+(?:này|kia|đó|ấy|nào)"
+    r"|tên\s+(?:này|kia|đó|ấy|nào)\s+(?:là\s+gì|nghe|rất|khá|của|có\s+nghĩa)"
     r"|cậu\s+(?:bé|nhóc|trai|con|út|mợ|hai|ba|tư|năm|sáu|bảy|tám|chín|mười|ấm|chiêu|cả)"
     r"|(?:ông|bà|thằng|con|mấy|nhiều)\s+cậu"
     r"|(?:chân|lông|cau|nhíu|châu|nhăn|mặt|mở)\s+mày"
     r"|mày\s+(?:râu|mặt|mò|ngài)"
-    r"|(?:thằng|con|đứa|cậu|em|bé|mấy|lũ)\s+nhóc"
+    r"|(?:thằng|con|đứa|cậu|em|bé|mấy|lũ|chú|cô|một)\s+nhóc"
     r"|nhóc\s+(?:con|này|kia|đó|ấy|tì)"
     r"|nàng\s+(?:tiên|công\s+chúa|thơ)"
     r"|gã\s+(?:khổng\s+lồ|hề|ăn\s+xin|mù)"

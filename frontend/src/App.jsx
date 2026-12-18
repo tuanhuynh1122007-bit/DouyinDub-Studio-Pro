@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from './api/client'
 import { TRANSLATION_STYLE_PRESETS } from './constants/translationStyles'
+import { shouldApplyJobResult } from './utils/projectWorkflow'
 import TopBar from './components/TopBar'
 import ProjectSidebar from './components/ProjectSidebar'
 import VideoCanvas from './components/VideoCanvas'
@@ -27,9 +28,17 @@ export default function App() {
   const [showPronounBar, setShowPronounBar] = useState(false)
   const [mediaVersion, setMediaVersion] = useState(Date.now())
 
-  const videoRef = useRef(null)
-  const [currentTime, setCurrentTime] = useState(0)
-  const [isPlaying, setIsPlaying] = useState(false)
+  const playerApiRef = useRef(null)
+  const activeProjectIdRef = useRef(null)
+  const [activeSegmentId, setActiveSegmentId] = useState(null)
+
+  const isBusy = Boolean(
+    jobState && (jobState.status === 'queued' || jobState.status === 'running')
+  )
+
+  useEffect(() => {
+    activeProjectIdRef.current = project?.id || null
+  }, [project?.id])
 
   const notify = useCallback((text, type = 'ok') => {
     setToast({ text, type })
@@ -51,6 +60,7 @@ export default function App() {
       if (!project && list.length > 0) {
         const full = await api.getProject(list[0].id)
         setProject(full)
+        if (full.language) setSourceLang(full.language)
         if (full.blur_boxes?.length) setSelectedBoxId(full.blur_boxes[0].id)
       }
     } catch (e) {
@@ -68,31 +78,37 @@ export default function App() {
     setProjects(list)
   }
 
-  const handleSelectProject = async (id) => {
-    try {
-      const full = await api.getProject(id)
-      setProject(full)
-      setCurrentTime(0)
-      setIsPlaying(false)
-      setMediaVersion(Date.now())
-      setSelectedBoxId(full.blur_boxes?.[0]?.id || '')
-    } catch (e) {
-      notify(e.message, 'error')
-    }
-  }
-
-  const handleDeleteProject = async (id) => {
-    if (!window.confirm('Xóa dự án này khỏi ổ đĩa?')) return
-    try {
-      await api.deleteProject(id)
-      await refreshProjectList()
-      if (project?.id === id) {
-        setProject(null)
+  const handleSelectProject = useCallback(
+    async (id) => {
+      if (isBusy) return
+      try {
+        const full = await api.getProject(id)
+        setProject(full)
+        setActiveSegmentId(null)
+        if (full.language) setSourceLang(full.language)
+        setMediaVersion(Date.now())
+        setSelectedBoxId(full.blur_boxes?.[0]?.id || '')
+      } catch (e) {
+        notify(e.message, 'error')
       }
-    } catch (e) {
-      notify(e.message, 'error')
-    }
-  }
+    },
+    [isBusy, notify]
+  )
+
+  const handleDeleteProject = useCallback(
+    async (id) => {
+      if (isBusy) return
+      if (!window.confirm('Xóa dự án này khỏi ổ đĩa?')) return
+      try {
+        await api.deleteProject(id)
+        await refreshProjectList()
+        setProject((prev) => (prev?.id === id ? null : prev))
+      } catch (e) {
+        notify(e.message, 'error')
+      }
+    },
+    [isBusy, notify]
+  )
 
   const persistProject = useCallback(
     async (targetProj = project, silent = false) => {
@@ -126,22 +142,22 @@ export default function App() {
         const tag = (document.activeElement?.tagName || '').toLowerCase()
         if (['input', 'textarea', 'select', 'button'].includes(tag)) return
         e.preventDefault()
-        const v = videoRef.current
-        if (v) {
-          if (v.paused) v.play().catch(() => {})
-          else v.pause()
-        }
+        playerApiRef.current?.togglePlay()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [persistProject])
 
-  const runJobAndPoll = async (startFn, onDone) => {
+  const runJobAndPoll = async (startFn, onDone, targetProjectId = null) => {
     try {
       const { job_id } = await startFn()
       const finalJob = await api.pollJob(job_id, (j) => setJobState(j))
       setJobState(null)
+      if (!shouldApplyJobResult(activeProjectIdRef.current, targetProjectId)) {
+        await refreshProjectList()
+        return
+      }
       await onDone(finalJob)
     } catch (e) {
       setJobState(null)
@@ -183,23 +199,27 @@ export default function App() {
 
   const handleTranscribe = async () => {
     if (!project) return
+    const pid = project.id
     await persistProject(project, true)
     await runJobAndPoll(
-      () => api.transcribe(project.id, sourceLang, null, extractMode),
+      () => api.transcribe(pid, sourceLang, null, extractMode),
       async (job) => {
         if (job.result?.project) setProject(job.result.project)
+        setMediaVersion(Date.now())
         await refreshProjectList()
         notify('Đã tách phụ đề/lời thoại & nhận diện giọng Nam/Nữ!')
-      }
+      },
+      pid
     )
   }
 
   const handleTranslate = async () => {
     if (!project) return
+    const pid = project.id
     await persistProject(project, true)
     await runJobAndPoll(
       () =>
-        api.translate(project.id, {
+        api.translate(pid, {
           contextNote: project.translation_config?.context_note || '',
           translationConfig: project.translation_config || null,
         }),
@@ -207,7 +227,8 @@ export default function App() {
         if (job.result?.project) setProject(job.result.project)
         await refreshProjectList()
         notify('Đã dịch xong tiếng Việt tự nhiên & đúng xưng hô!')
-      }
+      },
+      pid
     )
   }
 
@@ -278,23 +299,26 @@ export default function App() {
 
   const handleGenerateTts = async () => {
     if (!project) return
+    const pid = project.id
     await persistProject(project, true)
     await runJobAndPoll(
-      () => api.generateAllTts(project.id),
+      () => api.generateAllTts(pid),
       async (job) => {
         if (job.result?.project) setProject(job.result.project)
         setMediaVersion(Date.now())
         await refreshProjectList()
         notify('Đã tạo toàn bộ giọng lồng tiếng & file nghe thử!')
-      }
+      },
+      pid
     )
   }
 
   const handleRender = async () => {
     if (!project) return
+    const pid = project.id
     await persistProject(project, true)
     await runJobAndPoll(
-      () => api.renderProject(project.id),
+      () => api.renderProject(pid),
       async (job) => {
         if (job.result?.project) setProject(job.result.project)
         setMediaVersion(Date.now())
@@ -304,13 +328,20 @@ export default function App() {
         } else {
           notify('Đã xuất video MP4 thành phẩm sắc nét!')
         }
-      }
+      },
+      pid
     )
   }
 
   const handleRegenerateSegment = async (seg) => {
     if (!project) return
     try {
+      const mergedProject = {
+        ...project,
+        segments: (project.segments || []).map((s) => (s.id === seg.id ? seg : s)),
+      }
+      const saved = await persistProject(mergedProject, true)
+      if (!saved) return
       const updated = await api.regenerateSegmentTts(project.id, seg.id, seg)
       setProject(updated)
       setMediaVersion(Date.now())
@@ -334,10 +365,11 @@ export default function App() {
 
   const handleTranslateSegment = async (seg) => {
     if (!project) return
+    const pid = project.id
     await persistProject(project, true)
     await runJobAndPoll(
       () =>
-        api.translate(project.id, {
+        api.translate(pid, {
           segmentIds: [seg.id],
           contextNote: seg.note || project.translation_config?.context_note || '',
           translationConfig: project.translation_config || null,
@@ -346,7 +378,8 @@ export default function App() {
         if (job.result?.project) setProject(job.result.project)
         await refreshProjectList()
         notify(`Đã dịch lại câu #${seg.index}.`)
-      }
+      },
+      pid
     )
   }
 
@@ -439,13 +472,9 @@ export default function App() {
     })
   }, [])
 
-  const handlePlaySegment = (startSec) => {
-    const v = videoRef.current
-    if (!v) return
-    v.currentTime = startSec
-    setCurrentTime(startSec)
-    v.play().catch(() => {})
-  }
+  const handlePlaySegment = useCallback((startSec) => {
+    playerApiRef.current?.seekAndPlay(startSec)
+  }, [])
 
   const handleExportSrt = async () => {
     if (!project) return
@@ -467,8 +496,11 @@ export default function App() {
   const handleImportSrt = async (srtContent) => {
     if (!project) return
     try {
+      const saved = await persistProject(project, true)
+      if (!saved) return
       const updated = await api.importSrt(project.id, srtContent, true)
       setProject(updated)
+      setMediaVersion(Date.now())
       notify('Đã nhập phụ đề từ file .SRT.')
     } catch (e) {
       notify(e.message, 'error')
@@ -481,6 +513,7 @@ export default function App() {
         project={project}
         health={health}
         jobState={jobState}
+        mediaVersion={mediaVersion}
         sourceLang={sourceLang}
         setSourceLang={setSourceLang}
         extractMode={extractMode}
@@ -513,6 +546,7 @@ export default function App() {
           projects={projects}
           activeProjectId={project?.id}
           collapsed={sidebarCollapsed}
+          disabled={isBusy}
           onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
           onSelectProject={handleSelectProject}
           onDeleteProject={handleDeleteProject}
@@ -530,11 +564,8 @@ export default function App() {
               onUpdateSubtitleStyle={handleUpdateSubtitleStyle}
               showSubtitleGuide={controlTab === 'sub'}
               onUploadFile={handleUploadFile}
-              videoRefExternal={videoRef}
-              currentTime={currentTime}
-              onTimeUpdate={setCurrentTime}
-              isPlaying={isPlaying}
-              setIsPlaying={setIsPlaying}
+              playerApiRef={playerApiRef}
+              onActiveSegmentChange={setActiveSegmentId}
               canvasExpanded={canvasExpanded}
               onToggleCanvasExpand={() => setCanvasExpanded((v) => !v)}
             />
@@ -556,7 +587,7 @@ export default function App() {
           <SubtitleEditor
             project={project}
             presets={presets}
-            currentTime={currentTime}
+            activeSegmentId={activeSegmentId}
             mediaVersion={mediaVersion}
             saving={saving}
             polishing={polishing}

@@ -88,10 +88,10 @@ function formatShortTime(sec) {
   return `${String(m).padStart(2, '0')}:${r}`
 }
 
-export default function SubtitleEditor({
+function SubtitleEditor({
   project,
   presets,
-  currentTime,
+  activeSegmentId,
   mediaVersion,
   saving,
   polishing,
@@ -575,7 +575,7 @@ export default function SubtitleEditor({
             <tbody className="divide-y divide-slate-800/70">
               {filteredSegments.map((seg) => {
                 const origIdx = segments.findIndex((x) => x.id === seg.id)
-                const isActive = currentTime >= seg.start && currentTime <= seg.end
+                const isActive = seg.id === activeSegmentId
                 const slot = Math.max(0.1, seg.end - seg.start)
                 const hasTts = Boolean(seg.tts_file)
                 let rhythmBadgeClass = 'text-slate-400 bg-slate-800/60'
@@ -871,3 +871,5 @@ export default function SubtitleEditor({
     </section>
   )
 }
+
+export default React.memo(SubtitleEditor)

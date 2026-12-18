@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Callable, Optional
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import httpx
 
@@ -85,13 +85,13 @@ def probe_media(video_path: Path) -> dict:
     rotation = 0
     if "rotate" in tags:
         try:
-            rotation = abs(int(tags["rotate"]))
+            rotation = abs(int(round(float(tags["rotate"]))))
         except Exception:
             rotation = 0
     for sd in side_data:
         if "rotation" in sd:
             try:
-                rotation = abs(int(sd["rotation"]))
+                rotation = abs(int(round(float(sd["rotation"]))))
             except Exception:
                 pass
     if rotation in (90, 270):
@@ -197,8 +197,39 @@ def _run_yt_dlp(url: str, output_mp4: Path, log: Callable[[str], None]) -> tuple
                 encoding="utf-8",
                 env=get_subprocess_env(),
             )
-            downloaded.unlink(missing_ok=True)
             if conv.returncode != 0:
+                log("Stream copy sang MP4 không tương thích codec -> đang chuyển mã chuẩn H.264/AAC...")
+                conv = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-i",
+                        str(downloaded),
+                        "-c:v",
+                        "libx264",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-crf",
+                        "17",
+                        "-preset",
+                        "medium",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "192k",
+                        "-ar",
+                        "48000",
+                        "-movflags",
+                        "+faststart",
+                        str(output_mp4),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    env=get_subprocess_env(),
+                )
+            downloaded.unlink(missing_ok=True)
+            if conv.returncode != 0 or not output_mp4.exists():
                 return False, "", conv.stderr[-400:]
         else:
             if output_mp4.exists():
@@ -256,7 +287,7 @@ def _resolve_douyin_direct(url: str, output_mp4: Path, log: Callable[[str], None
                 html = share_resp.text or ""
 
                 # Look for window._ROUTER_DATA JSON
-                m = re.search(r"window\._ROUTER_DATA\s*=\s*(\{.*?\})</script>", html, re.S)
+                m = re.search(r"window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*;?\s*</script>", html, re.S)
                 if m:
                     try:
                         router_data = json.loads(m.group(1))
@@ -354,7 +385,7 @@ def _resolve_via_custom_parser(url: str, output_mp4: Path, log: Callable[[str], 
     try:
         with httpx.Client(timeout=30.0, follow_redirects=True, headers=headers) as client:
             if "{url}" in parser_url:
-                resp = client.get(parser_url.replace("{url}", url))
+                resp = client.get(parser_url.replace("{url}", quote(url, safe="")))
             else:
                 resp = client.get(parser_url, params={"url": url})
                 if resp.status_code >= 400:

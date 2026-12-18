@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -9,6 +10,7 @@ CACHE_DIR = DATA_DIR / "cache"
 VOICE_PREVIEW_CACHE_DIR = CACHE_DIR / "voice_previews"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 COOKIES_FILE = DATA_DIR / "cookies.txt"
+PROJECT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 for _d in (DATA_DIR, PROJECTS_DIR, CACHE_DIR, VOICE_PREVIEW_CACHE_DIR):
     _d.mkdir(parents=True, exist_ok=True)
@@ -58,10 +60,36 @@ def save_settings(data: dict) -> dict:
     return merged
 
 
-def get_project_dir(project_id: str) -> Path:
-    d = PROJECTS_DIR / project_id
-    d.mkdir(parents=True, exist_ok=True)
+def validate_project_id(project_id: str) -> str:
+    pid = (project_id or "").strip()
+    if not PROJECT_ID_RE.fullmatch(pid):
+        raise ValueError("Mã dự án không hợp lệ.")
+    return pid
+
+
+def get_project_dir(project_id: str, create: bool = True) -> Path:
+    pid = validate_project_id(project_id)
+    base = PROJECTS_DIR.resolve()
+    d = (base / pid).resolve()
+    if not d.is_relative_to(base):
+        raise ValueError("Đường dẫn dự án không hợp lệ.")
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def resolve_project_file(project_dir: Path, rel_path: str) -> Path:
+    raw = (rel_path or "").strip()
+    if not raw:
+        raise ValueError("Đường dẫn tệp rỗng.")
+    candidate = Path(raw)
+    if raw.startswith(("/", "\\")) or candidate.is_absolute() or ".." in candidate.parts or ":" in raw:
+        raise ValueError(f"Đường dẫn tệp không hợp lệ: {raw}")
+    base = project_dir.resolve()
+    resolved = (base / candidate).resolve()
+    if not resolved.is_relative_to(base) or resolved == base:
+        raise ValueError(f"Đường dẫn tệp vượt ra ngoài thư mục dự án: {raw}")
+    return resolved
 
 
 def get_downloads_dir() -> Path:

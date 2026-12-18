@@ -54,7 +54,14 @@ def _determine_subtitle_crop(project_w: int, project_h: int, blur_boxes: list[Bl
 def _has_text_strokes(gray_img: np.ndarray, scale_w: int, scale_h: int, kernel: np.ndarray) -> tuple[bool, np.ndarray]:
     bright = (gray_img > 195).astype(np.uint8)
     dark_near = cv2.dilate((gray_img < 85).astype(np.uint8), kernel)
-    stroke = bright & dark_near
+    classic_stroke = bright & dark_near
+
+    # Also capture colored/mid-contrast subtitles without heavy black borders via local gradient
+    grad_kernel = np.ones((3, 3), np.uint8)
+    morph_grad = cv2.morphologyEx(gray_img, cv2.MORPH_GRADIENT, grad_kernel)
+    edge_stroke = (morph_grad > 55).astype(np.uint8)
+
+    stroke = classic_stroke | edge_stroke
     band = stroke[
         int(scale_h * 0.06) : int(scale_h * 0.95),
         int(scale_w * 0.10) : int(scale_w * 0.90),
@@ -65,6 +72,34 @@ def _has_text_strokes(gray_img: np.ndarray, scale_w: int, scale_h: int, kernel: 
     if int((row_sums >= 4).sum()) < 4:
         return False, stroke
     return True, stroke
+
+
+def _is_same_subtitle_patch(prev_gray: np.ndarray, cur_gray: np.ndarray) -> bool:
+    """Compare two subtitle crop patches reliably for both light-on-dark and dark-on-light text."""
+    if prev_gray.shape != cur_gray.shape or prev_gray.size == 0:
+        return False
+
+    # Mean absolute difference quickly rejects text changes inside uniform white/colored boxes
+    if float(np.mean(np.abs(prev_gray.astype(np.int16) - cur_gray.astype(np.int16)))) > 16.0:
+        return False
+
+    prev_dark = prev_gray < 110
+    cur_dark = cur_gray < 110
+    dark_union = int(np.sum(prev_dark | cur_dark))
+    if dark_union >= 20:
+        dark_iou = int(np.sum(prev_dark & cur_dark)) / dark_union
+        if dark_iou < 0.65:
+            return False
+
+    prev_bright = prev_gray > 190
+    cur_bright = cur_gray > 190
+    bright_union = int(np.sum(prev_bright | cur_bright))
+    if bright_union >= 20:
+        bright_iou = int(np.sum(prev_bright & cur_bright)) / bright_union
+        if bright_iou < 0.68:
+            return False
+
+    return dark_union >= 20 or bright_union >= 20
 
 
 def extract_ocr_subtitles(
@@ -140,10 +175,8 @@ def extract_ocr_subtitles(
             # Kiểm tra nhanh xem BBox chữ hiện tại còn giữ nguyên trên khung hình không
             if active_text and active_bbox is not None and active_tpl is not None:
                 x1, y1, x2, y2 = active_bbox
-                cur_patch = gray[y1:y2, x1:x2] > 190
-                inter = int(np.sum(cur_patch & active_tpl))
-                union = int(np.sum(cur_patch | active_tpl))
-                if (inter / max(1, union)) >= 0.68:
+                cur_patch = gray[y1:y2, x1:x2]
+                if _is_same_subtitle_patch(active_tpl, cur_patch):
                     raw_events.append((t_sec, active_text, active_conf))
                     continue
 
@@ -196,7 +229,7 @@ def extract_ocr_subtitles(
                 x2 = min(scale_w, max(b[2] for b in boxes_kept) + 2)
                 y2 = min(scale_h, max(b[3] for b in boxes_kept) + 2)
                 active_bbox = (x1, y1, x2, y2)
-                active_tpl = gray[y1:y2, x1:x2] > 190
+                active_tpl = gray[y1:y2, x1:x2].copy()
                 prev_empty_stroke = None
                 raw_events.append((t_sec, active_text, active_conf))
             else:
