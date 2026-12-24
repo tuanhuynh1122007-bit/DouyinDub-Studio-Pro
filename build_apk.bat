@@ -28,7 +28,7 @@ if errorlevel 1 exit /b 1
 
 echo [3/3] Bien dich Native Java/MLKit va ky so DouyinDub-Studio-Pro.apk...
 cd /d "%ROOT%frontend\android"
-call gradlew.bat assembleRelease --no-daemon
+call .\gradlew.bat assembleRelease --no-daemon
 if errorlevel 1 exit /b 1
 
 if not exist "%ROOT%release" mkdir "%ROOT%release"

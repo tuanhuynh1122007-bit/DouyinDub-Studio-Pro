@@ -778,11 +778,12 @@ export async function transcribeIslandsMobile({
   let failedIslands = [...islands]
   const geminiSegments = []
 
-  // Tier 1: Turbo 4-Worker x 36-Clip Native ADTS AAC 16kHz Batch (10.8x smaller upload, 0MB JS bridge overhead, ~25 calls/hour!)
+  // Tier 1: Turbo 4-Worker Native ADTS AAC 16kHz Batch, tối đa 36 cụm/lô (10.8x smaller upload, 0MB JS bridge overhead)
   if (geminiKey) {
     const validIslands = islands.filter((isl) => (isl.end - isl.start) >= 0.16)
     const useNativeAacBatch = typeof nativeGeminiAudioBatch === 'function'
-    const batchSize = useNativeAacBatch ? 36 : 18
+    // Chia đều cho 4 luồng: video ngắn thì lô nhỏ, trả về nhanh hơn hẳn một lô 36
+    const batchSize = useNativeAacBatch ? Math.max(10, Math.min(36, Math.ceil(validIslands.length / 4))) : 18
     const batches = []
     for (let b = 0; b < validIslands.length; b += batchSize) {
       batches.push(validIslands.slice(b, b + batchSize))

@@ -306,3 +306,19 @@ test('mobile re-translation reports lines that failed instead of claiming succes
   assert.deepEqual(failed, ['a'])
   assert.ok(out[0].vi_text)
 })
+
+test('mobile cloud listening splits a short video across four parallel batches', async () => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js')
+  const sizes = []
+  const segs = await transcribeIslandsMobile({
+    islands: Array.from({ length: 40 }, (_, i) => ({ start: i * 2, end: i * 2 + 1 })),
+    settings: { gemini_api_key: 'test-key' },
+    nativeGeminiAudioBatch: async ({ slices }) => {
+      sizes.push(slices.length)
+      const out = slices.map((_, idx) => ({ idx, text: `line ${slices[idx].start}` }))
+      return { status: 200, text: JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(out) }] } }] }) }
+    },
+  })
+  assert.deepEqual(sizes, [10, 10, 10, 10])
+  assert.equal(segs.length, 40)
+})
