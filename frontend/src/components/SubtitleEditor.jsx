@@ -48,7 +48,7 @@ function PronounField({ label, value, options, defaultHint = 'Theo kiểu', onCh
               setCustomMode(false)
               if (isCustomVal) onChange('')
             }}
-            className="flex h-7 w-6 items-center justify-center rounded border border-slate-700 bg-slate-800 text-slate-400 hover:text-white"
+            className="flex h-7 w-6 items-center justify-center rounded border border-slate-700 bg-slate-800 text-slate-400 hover:text-slate-50"
             title="Chọn lại từ danh sách"
           >
             <X className="h-3 w-3" />
@@ -294,11 +294,16 @@ function SubtitleEditor({
 
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-3.5 py-2 text-xs">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[13px] font-extrabold text-slate-100">
-            Phụ đề & Phân vai ({segments.length})
-          </span>
-
+        <span className="text-[13px] font-extrabold text-slate-100">
+          Phụ đề & Phân vai ({segments.length})
+        </span>
+        <div
+          className={`flex items-center gap-1.5 ${
+            mobileFullWidth
+              ? 'no-scrollbar order-last w-full overflow-x-auto [&>button]:h-9 [&>button]:shrink-0'
+              : 'mr-auto flex-wrap'
+          }`}
+        >
           <button
             type="button"
             onClick={() => handleInsertAfter(segments.length - 1)}
@@ -318,7 +323,7 @@ function SubtitleEditor({
             }`}
           >
             <Replace className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Tìm & Thay thế</span>
+            <span>Tìm & Thay thế</span>
           </button>
 
           <button
@@ -343,7 +348,7 @@ function SubtitleEditor({
             type="button"
             onClick={onExportSrt}
             disabled={!segments.length}
-            className="hidden sm:flex items-center gap-1 rounded-lg border border-white/10 bg-slate-800/90 px-2.5 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-700 disabled:opacity-40"
+            className="flex items-center gap-1 rounded-lg border border-white/10 bg-slate-800/90 px-2.5 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-700 disabled:opacity-40"
           >
             <Download className="h-3.5 w-3.5" />
             <span>Xuất .SRT</span>
@@ -366,7 +371,7 @@ function SubtitleEditor({
           <button
             type="button"
             onClick={() => srtInputRef.current?.click()}
-            className="hidden sm:flex items-center gap-1 rounded-lg border border-white/10 bg-slate-800/90 px-2.5 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-700"
+            className="flex items-center gap-1 rounded-lg border border-white/10 bg-slate-800/90 px-2.5 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-700"
           >
             <FileUp className="h-3.5 w-3.5" />
             <span>Nhập .SRT</span>
@@ -446,7 +451,7 @@ function SubtitleEditor({
                 type="button"
                 disabled={!segments.length || polishing}
                 onClick={onPolishSubtitles}
-                className="flex h-7 items-center gap-1 rounded-md bg-amber-600 px-2.5 text-[11px] font-bold text-white transition hover:bg-amber-500 disabled:opacity-40"
+                className="flex h-7 items-center gap-1 rounded-md bg-amber-700 px-2.5 text-[11px] font-bold text-white transition hover:bg-amber-600 disabled:opacity-40"
                 title="Đổi xưng hô & sửa câu thô ngay trên phụ đề tiếng Việt hiện tại (tức thì)"
               >
                 {polishing ? (
@@ -614,6 +619,9 @@ function SubtitleEditor({
                   } else {
                     rhythmBadgeClass = 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/40'
                   }
+                } else if (project.dub_preview_file && (seg.vi_text || seg.source_text || '').trim()) {
+                  rhythmLabel = 'Chưa có giọng'
+                  rhythmBadgeClass = 'bg-rose-500/20 text-rose-200 border border-rose-500/40'
                 }
 
                 return (
@@ -640,7 +648,7 @@ function SubtitleEditor({
                         <button
                           type="button"
                           onClick={() => onPlaySegment(seg.start)}
-                          className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-800 text-slate-200 hover:bg-indigo-600"
+                          className="flex h-10 w-10 items-center justify-center rounded-lg bg-slate-800 text-slate-200 hover:bg-indigo-600 hover:text-white"
                           title="Phát đoạn video này"
                         >
                           <Play className="h-4 w-4" />
@@ -649,7 +657,7 @@ function SubtitleEditor({
                           type="button"
                           disabled={!seg.tts_file}
                           onClick={() => playSegAudio(seg)}
-                          className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-800 text-violet-300 disabled:opacity-30"
+                          className="flex h-10 w-10 items-center justify-center rounded-lg bg-slate-800 text-violet-300 disabled:opacity-30"
                           title="Nghe riêng giọng câu này"
                         >
                           <Volume2 className="h-4 w-4" />
@@ -658,7 +666,7 @@ function SubtitleEditor({
                           type="button"
                           disabled={regenId === seg.id}
                           onClick={() => handleRegenerateClick(seg)}
-                          className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-800 text-emerald-300 disabled:opacity-40"
+                          className="flex h-10 w-10 items-center justify-center rounded-lg bg-slate-800 text-emerald-300 disabled:opacity-40"
                           title="Tạo lại giọng riêng câu này"
                         >
                           {regenId === seg.id ? (
@@ -670,7 +678,7 @@ function SubtitleEditor({
                         <button
                           type="button"
                           onClick={() => handleDeleteSeg(seg.id)}
-                          className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-800/80 text-rose-400"
+                          className="flex h-10 w-10 items-center justify-center rounded-lg bg-slate-800/80 text-rose-400"
                           title="Xóa câu"
                         >
                           <Trash2 className="h-4 w-4" />
@@ -824,7 +832,7 @@ function SubtitleEditor({
         ) : (
             /* Desktop & Tablet Table View — rendered exclusively on desktop */
             <table className="w-full min-w-[960px] border-collapse text-left text-[13px]">
-              <thead className="sticky top-0 z-10 border-b border-white/10 bg-[#090d1a]/95 text-[11px] font-bold uppercase tracking-wider text-slate-400 backdrop-blur">
+              <thead className="sticky top-0 z-10 border-b border-white/10 bg-bar/95 text-[11px] font-bold uppercase tracking-wider text-slate-400 backdrop-blur">
                 <tr>
                   <th className="w-10 px-2 py-2.5 text-center">#</th>
                   <th className="w-28 px-2 py-2.5">Thời gian (giây)</th>
@@ -854,6 +862,9 @@ function SubtitleEditor({
                   } else {
                     rhythmBadgeClass = 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/40'
                   }
+                } else if (project.dub_preview_file && (seg.vi_text || seg.source_text || '').trim()) {
+                  rhythmLabel = 'Chưa có giọng'
+                  rhythmBadgeClass = 'bg-rose-500/20 text-rose-200 border border-rose-500/40'
                 }
 
                 return (
@@ -870,7 +881,7 @@ function SubtitleEditor({
                     <td className="px-2 py-2">
                       <div className="flex flex-col gap-1">
                         <label className="flex items-center gap-1">
-                          <span className="w-6 text-[10px] font-medium text-slate-500">Đầu</span>
+                          <span className="w-6 text-[10px] font-medium text-slate-400">Đầu</span>
                           <input
                             type="number"
                             step="0.05"
@@ -889,7 +900,7 @@ function SubtitleEditor({
                           />
                         </label>
                         <label className="flex items-center gap-1">
-                          <span className="w-6 text-[10px] font-medium text-slate-500">Cuối</span>
+                          <span className="w-6 text-[10px] font-medium text-slate-400">Cuối</span>
                           <input
                             type="number"
                             step="0.05"
@@ -905,7 +916,7 @@ function SubtitleEditor({
                             className="h-6 w-16 rounded border border-slate-700 bg-slate-950 px-1.5 font-mono text-[11px] text-slate-400 focus:border-indigo-500 focus:outline-none"
                           />
                         </label>
-                        <span className="pl-7 font-mono text-[10px] text-slate-500">
+                        <span className="pl-7 font-mono text-[10px] text-slate-400">
                           {formatShortTime(seg.start)}
                         </span>
                       </div>
@@ -1006,7 +1017,7 @@ function SubtitleEditor({
                       </div>
 
                       {seg.detected_pitch_hz && (
-                        <div className="mt-1 text-[10px] text-slate-500">
+                        <div className="mt-1 text-[10px] text-slate-400">
                           Gốc: {seg.detected_gender === 'male' ? 'Nam' : 'Nữ'} · {seg.detected_pitch_hz}Hz
                         </div>
                       )}
@@ -1074,7 +1085,7 @@ function SubtitleEditor({
                         <button
                           type="button"
                           onClick={() => onPlaySegment(seg.start)}
-                          className="rounded p-1.5 text-slate-300 hover:bg-slate-700 hover:text-white"
+                          className="rounded p-1.5 text-slate-300 hover:bg-slate-700 hover:text-slate-50"
                           title="Phát đoạn video này"
                         >
                           <Play className="h-3.5 w-3.5" />
@@ -1105,7 +1116,7 @@ function SubtitleEditor({
                           type="button"
                           disabled={origIdx >= segments.length - 1}
                           onClick={() => handleMergeBelow(origIdx)}
-                          className="rounded p-1.5 text-slate-400 hover:bg-slate-700 hover:text-white disabled:opacity-25"
+                          className="rounded p-1.5 text-slate-400 hover:bg-slate-700 hover:text-slate-50 disabled:opacity-25"
                           title="Gộp với câu dưới"
                         >
                           <Merge className="h-3.5 w-3.5" />
@@ -1113,7 +1124,7 @@ function SubtitleEditor({
                         <button
                           type="button"
                           onClick={() => handleInsertAfter(origIdx)}
-                          className="rounded p-1.5 text-slate-400 hover:bg-slate-700 hover:text-white"
+                          className="rounded p-1.5 text-slate-400 hover:bg-slate-700 hover:text-slate-50"
                           title="Chèn câu mới bên dưới"
                         >
                           <Plus className="h-3.5 w-3.5" />
@@ -1121,7 +1132,7 @@ function SubtitleEditor({
                         <button
                           type="button"
                           onClick={() => handleDeleteSeg(seg.id)}
-                          className="rounded p-1.5 text-slate-500 hover:bg-rose-500/20 hover:text-rose-400"
+                          className="rounded p-1.5 text-slate-400 hover:bg-rose-500/20 hover:text-rose-400"
                           title="Xóa câu"
                         >
                           <Trash2 className="h-3.5 w-3.5" />

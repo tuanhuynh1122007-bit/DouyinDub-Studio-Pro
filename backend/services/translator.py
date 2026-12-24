@@ -8,12 +8,12 @@ import time
 from typing import Callable, Optional
 
 import httpx
-from deep_translator import GoogleTranslator
+from deep_translator import GoogleTranslator, MyMemoryTranslator
 
 from config import load_settings
 from models.schemas import Segment, TranslationConfig
 from services.ja_en_polisher import polish_ja_en_segments
-from services.stt_service import split_text_screen_safe
+from services.stt_service import detect_text_language, split_text_screen_safe
 from services.vi_polisher import (
     CJK_COMMON_GLOSSARY,
     CJK_EXACT_UTILITY,
@@ -116,8 +116,9 @@ def _compute_segment_budget(
         max_u = max(ideal, max(3, round(rhythm_sec * 5.6)))
         unit_key = "chars"
     else:
-        ideal = max(2, round(slot_sec * 4.4))
-        max_u = max(ideal, max(3, round(rhythm_sec * 5.4)))
+        # Đo trên 63 câu giọng Hoài My: giây = 0.21 * âm tiết + 0.30. max cho phép đọc nhanh tối đa 1.15x.
+        ideal = max(2, round((slot_sec - 0.30) / 0.21))
+        max_u = max(ideal, 3, round((rhythm_sec * 1.15 - 0.30) / 0.21))
         unit_key = "words"
 
     return {
@@ -843,10 +844,32 @@ def _translate_batch_google_free(
                             gt_tgt = "zh-CN" if tgt_lang == "zh" else tgt_lang
                             gt = GoogleTranslator(source=mapped_lang, target=gt_tgt)
                             val = (gt.translate(clean_src) or "").strip()
-                        except Exception as exc:
-                            raise RuntimeError(f"Không thể kết nối dịch miễn phí: {exc}") from exc
-                result[s_obj.id] = val or clean_src
+                        except Exception:
+                            # Google không phản hồi: trả phần đã dịch, nguồn kế tiếp lo các câu còn thiếu
+                            return result
+                if val:
+                    result[s_obj.id] = val
 
+    return result
+
+
+def _translate_batch_mymemory(batch: list[Segment], source_language: str, target_language: str) -> dict[str, str]:
+    """Nguồn cuối, không cần khóa. shortcut: MyMemory giới hạn khoảng 5000 ký tự/ngày, đổi nguồn khác nếu hay chạm trần."""
+    codes = {"vi": "vi-VN", "zh": "zh-CN", "ja": "ja-JP", "en": "en-US", "ko": "ko-KR"}
+    result: dict[str, str] = {}
+    for seg in batch:
+        src = _normalize_source_line(seg.source_text)
+        lang = detect_text_language(src) or source_language
+        if lang not in codes or lang == target_language:
+            continue
+        try:
+            val = MyMemoryTranslator(source=codes[lang], target=codes[target_language]).translate(src) or ""
+        except Exception:
+            break
+        if "MYMEMORY WARNING" in val.upper():
+            break
+        if val.strip() and not _has_untranslated_source(val, src, target_language):
+            result[seg.id] = _clean_html_fragment(val)
     return result
 
 
@@ -871,7 +894,8 @@ def _condense_overbudget_llm(
 
     prompt = (
         f"You are a film dubbing timing editor for {lang_name}.\n"
-        "Each item below is slightly too long for the actor's actual speaking slot (duration_sec).\n"
+        "Each item below is too long for the actor's actual speaking slot (duration_sec): "
+        "it has current_units words/characters, cut at least current_units - max_units of them.\n"
         "Rewrite 'current_text' so it fits <= max_units (words for VI/EN, characters for JA/ZH) while keeping 100% of the core meaning, natural spoken tone, and emotional punch.\n"
         f"{pronoun_rule}"
         "Return ONLY a valid JSON array: [{\"id\": \"...\", \"vi_text\": \"...\"}].\n\n"
@@ -915,7 +939,9 @@ def translate_segments(
     target_language: str = "vi",
     title: str = "",
     log: Optional[Callable[[str], None]] = None,
+    failed: Optional[list[int]] = None,
 ) -> list[Segment]:
+    """`failed` (nếu có) nhận số thứ tự các câu không nguồn nào dịch được; các câu đó giữ nguyên lời cũ."""
     if not segments:
         return segments
 
@@ -938,6 +964,16 @@ def translate_segments(
             use_provider = "gemini"
         elif openai_key:
             use_provider = "openai"
+
+    # Chuỗi dự phòng: nguồn chính -> LLM còn lại -> Google -> MyMemory.
+    # api.openai.com tính tiền nên không bao giờ tự chuyển sang; endpoint tương thích khác (vd FreeLLMAPI) thì được.
+    openai_url = settings.get("openai_base_url") or "https://api.openai.com/v1"
+    providers = [use_provider]
+    if use_provider == "openai" and gemini_key:
+        providers.append("gemini")
+    elif use_provider == "gemini" and openai_key and "api.openai.com" not in openai_url:
+        providers.append("openai")
+    providers += [p for p in ("google_free", "mymemory") if p not in providers]
 
     cfg = translation_config or TranslationConfig()
     eff = resolve_effective_pronouns(cfg, title=title, segments=segments, extra_context=context_note)
@@ -966,63 +1002,64 @@ def translate_segments(
         for i in range(0, len(to_translate), batch_size)
     ]
 
+    def _call_provider(provider: str, batch: list[Segment]) -> dict[str, str]:
+        style_id = cfg.style or "auto_smooth"
+        if provider == "gemini":
+            return _translate_batch_gemini(
+                segments,
+                batch,
+                gemini_key,
+                settings.get("gemini_model") or "gemini-3.5-flash-lite",
+                eff,
+                target_language=tgt_lang,
+                style_id=style_id,
+            )
+        if provider == "openai":
+            return _translate_batch_openai(
+                segments,
+                batch,
+                openai_url,
+                openai_key,
+                settings.get("openai_model") or "gpt-4o-mini",
+                eff,
+                target_language=tgt_lang,
+                style_id=style_id,
+            )
+        if provider == "mymemory":
+            return _translate_batch_mymemory(batch, source_language, tgt_lang)
+        g_kwargs = {"source_language": source_language}
+        if tgt_lang != "vi":
+            g_kwargs["target_language"] = tgt_lang
+        return _translate_batch_google_free(segments, batch, eff, **g_kwargs)
+
+    working: set[str] = set()
+
     def _process_one_batch(batch_num: int, batch: list[Segment]) -> tuple[int, dict[str, str], bool]:
         local_map: dict[str, str] = {}
         local_fb = False
-        try:
-            if use_provider == "gemini":
-                res = _translate_batch_gemini(
-                    segments,
-                    batch,
-                    gemini_key,
-                    settings.get("gemini_model") or "gemini-3.5-flash-lite",
-                    eff,
-                    target_language=tgt_lang,
-                    style_id=cfg.style or "auto_smooth",
-                )
-            elif use_provider == "openai":
-                res = _translate_batch_openai(
-                    segments,
-                    batch,
-                    settings.get("openai_base_url") or "https://api.openai.com/v1",
-                    openai_key,
-                    settings.get("openai_model") or "gpt-4o-mini",
-                    eff,
-                    target_language=tgt_lang,
-                    style_id=cfg.style or "auto_smooth",
-                )
-            else:
-                g_kwargs = {"source_language": source_language}
-                if tgt_lang != "vi":
-                    g_kwargs["target_language"] = tgt_lang
-                res = _translate_batch_google_free(segments, batch, eff, **g_kwargs)
-            local_map.update(res)
-            if use_provider != "google_free":
-                missing = [s for s in batch if not (res.get(s.id) or "").strip()]
-                if missing:
-                    local_fb = True
-                    if log:
-                        log(
-                            f"Lô {batch_num} thiếu {len(missing)}/{len(batch)} câu từ {use_provider} -> bổ sung bằng Google Dịch."
-                        )
-                    g_kwargs = {"source_language": source_language}
-                    if tgt_lang != "vi":
-                        g_kwargs["target_language"] = tgt_lang
-                    fb = _translate_batch_google_free(segments, missing, eff, **g_kwargs)
-                    local_map.update(fb)
-            if log:
-                log(f"Đã dịch xong lô {batch_num}/{len(batches)} ({len(res)}/{len(batch)} câu).")
-        except Exception as exc:
-            if use_provider == "google_free":
-                raise
-            local_fb = True
-            if log:
-                log(f"Cảnh báo dịch lô {batch_num} bằng {use_provider} lỗi ({exc}) -> fallback Google Dịch.")
-            g_kwargs = {"source_language": source_language}
-            if tgt_lang != "vi":
-                g_kwargs["target_language"] = tgt_lang
-            res = _translate_batch_google_free(segments, batch, eff, **g_kwargs)
-            local_map.update(res)
+        missing = batch
+        for provider in providers:
+            try:
+                res = _call_provider(provider, missing)
+            except Exception as exc:
+                res = {}
+                if log:
+                    # Lỗi httpx có thể chứa URL kèm khóa API
+                    reason = re.sub(r"key=[^&\s'\"]+", "key=***", str(exc))
+                    log(f"Lô {batch_num}: {provider} lỗi ({reason}).")
+            got = {s.id: res[s.id] for s in missing if (res.get(s.id) or "").strip()}
+            local_map.update(got)
+            if got:
+                working.add(provider)
+            if got and provider in ("google_free", "mymemory"):
+                local_fb = True
+            missing = [s for s in missing if s.id not in got]
+            if not missing:
+                break
+            if log and provider != providers[-1]:
+                log(f"Lô {batch_num}: {provider} thiếu {len(missing)}/{len(batch)} câu -> thử nguồn kế tiếp.")
+        if log:
+            log(f"Đã dịch xong lô {batch_num}/{len(batches)} ({len(local_map)}/{len(batch)} câu).")
         return batch_num, local_map, local_fb
 
     if len(batches) <= 1:
@@ -1040,6 +1077,14 @@ def translate_segments(
                 translated_map.update(b_map)
                 if b_fb:
                     used_google_fallback = True
+
+    if not translated_map:
+        raise RuntimeError("Mọi nguồn dịch đều lỗi. Kiểm tra mạng và khóa API rồi thử lại.")
+    untranslated = [s.index for s in to_translate if s.id not in translated_map]
+    if failed is not None:
+        failed.extend(untranslated)
+    if untranslated and log:
+        log(f"CẢNH BÁO: {len(untranslated)} câu chưa dịch được: {', '.join(f'#{i}' for i in untranslated)}.")
 
     updated: list[Segment] = []
     for seg in segments:
@@ -1089,8 +1134,7 @@ def translate_segments(
         cur_units = _count_target_units(seg_u.vi_text, tgt_lang)
         if (
             use_provider in ("gemini", "openai")
-            and cur_units > bgt["max"] + 2
-            and cur_units > int(bgt["max"] * 1.22)
+            and cur_units > bgt["max"]
         ):
             over_llm_candidates.append(
                 {
@@ -1099,10 +1143,14 @@ def translate_segments(
                     "max_units": bgt["max"],
                     "source_text": seg_u.source_text,
                     "current_text": seg_u.vi_text,
+                    "current_units": cur_units,
                 }
             )
 
-    if over_llm_candidates and use_provider in ("gemini", "openai"):
+    # LLM vừa lỗi cả lượt thì không gọi nó thêm. Vòng 2 chỉ cho câu vẫn còn dài hơn khung.
+    for _ in range(2):
+        if not over_llm_candidates or use_provider not in working:
+            break
         if log:
             log(f"Đang cô đọng nhịp thoại song song cho {len(over_llm_candidates)} câu dài...")
         condensed_map: dict[str, str] = {}
@@ -1124,15 +1172,24 @@ def translate_segments(
                     condensed_map.update(f.result())
                 except Exception:
                     pass
-        if condensed_map:
-            for seg_u in updated:
-                cand = (condensed_map.get(seg_u.id) or "").strip()
-                if (
-                    cand
-                    and not _has_untranslated_source(cand, seg_u.source_text, tgt_lang)
-                    and _count_target_units(cand, tgt_lang) < _count_target_units(seg_u.vi_text, tgt_lang)
-                ):
-                    seg_u.vi_text = cand
+        if not condensed_map:
+            break
+        by_id = {seg_u.id: seg_u for seg_u in updated}
+        still_over: list[dict] = []
+        for item in over_llm_candidates:
+            seg_u = by_id[item["id"]]
+            cand = (condensed_map.get(seg_u.id) or "").strip()
+            cand_units = _count_target_units(cand, tgt_lang)
+            if (
+                cand_units
+                and not _has_untranslated_source(cand, seg_u.source_text, tgt_lang)
+                and cand_units < item["current_units"]
+            ):
+                seg_u.vi_text = cand
+                item = {**item, "current_text": cand, "current_units": cand_units}
+            if item["current_units"] > item["max_units"]:
+                still_over.append(item)
+        over_llm_candidates = still_over
 
     # Auto-split any oversized translated paragraph into crisp 1-2 line screen-safe subtitle cards!
     if target_set is None:

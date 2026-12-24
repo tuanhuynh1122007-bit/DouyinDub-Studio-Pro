@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import wave
 import json
 import sys
 from pathlib import Path
@@ -18,7 +20,10 @@ if str(BACKEND_DIR) not in sys.path:
 import config  # noqa: E402
 import main  # noqa: E402
 from models.schemas import Project, Segment, TranslationConfig  # noqa: E402
-from services import downloader, ocr_service, translator, vi_polisher  # noqa: E402
+from services import vieneu_tts  # noqa: E402
+from services import voice_presets  # noqa: E402
+from services.voice_presets import get_preset, synthesize_edge_tts  # noqa: E402
+from services import downloader, ocr_service, stt_service, translator, tts_service, vi_polisher  # noqa: E402
 from services.job_manager import job_manager  # noqa: E402
 
 
@@ -462,3 +467,447 @@ def test_ocr_detects_text_change_inside_white_box():
     # Same patch should match; different black text in same white box must NOT match
     assert ocr_service._is_same_subtitle_patch(box1, box1.copy()) is True
     assert ocr_service._is_same_subtitle_patch(box1, box2) is False
+
+
+# ---------------------------------------------------------------------------
+# Nghe đủ câu: không nghe trùng, không bỏ âm thầm cụm Gemini trả rỗng
+# ---------------------------------------------------------------------------
+def test_merge_intervals_never_overlaps_and_keeps_all_speech():
+    # Trích từ video thật: 2 lượt VAD cắt khác nhau quanh giây 34-43
+    raw = [(34.47, 36.06), (34.47, 37.66), (36.35, 40.70), (37.68, 43.58), (45.0, 46.0), (46.2, 47.0)]
+    out = stt_service._merge_intervals(raw)
+    assert out == [(34.47, 43.58), (45.0, 47.0)]
+    # Mảnh liền kề (không chồng) vẫn không vượt 4.6s
+    assert stt_service._merge_intervals([(0.0, 3.0), (3.1, 6.0)]) == [(0.0, 3.0), (3.1, 6.0)]
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("In this town, everyone has a guardian angel.", "en"),
+        ("近日我发现一处妖市", "zh"),
+        ("他说 OK 然后走了", "zh"),
+        ("お前、何者だ？", "ja"),
+        ("안녕하세요 여러분", "ko"),
+        ("OK", None),
+        ("", None),
+    ],
+)
+def test_detect_text_language(text, expected):
+    assert stt_service.detect_text_language(text) == expected
+
+
+def _run_fake_gemini(monkeypatch, tmp_path, reply, language, n=4):
+    class FakeClient:
+        def __init__(self, **kwargs): ...
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def post(self, url, json=None):
+            body = {"candidates": [{"content": {"parts": [{"text": reply}]}}]}
+            return SimpleNamespace(status_code=200, json=lambda: body)
+
+    monkeypatch.setattr(stt_service, "_encode_adts_aac_16k", lambda *a: b"x" * 1000)
+    monkeypatch.setattr(stt_service, "_parse_adts_frames", lambda b: [(i, 1) for i in range(1000)])
+    monkeypatch.setattr(stt_service.httpx, "Client", FakeClient)
+    return stt_service._try_gemini_adts_batch_stt(
+        wav_path=tmp_path / "a.wav",
+        aac_path=tmp_path / "a.aac",
+        islands=[(i * 2.0, i * 2.0 + 1.0) for i in range(n)],
+        language=language,
+        settings={"gemini_api_key": "test"},
+    )
+
+
+def test_gemini_empty_or_omitted_clips_are_reported_missed(monkeypatch, tmp_path):
+    reply = json.dumps([{"idx": 0, "text": "She climbs everything here."}, {"idx": 1, "text": ""}, {"idx": 3, "text": "Safe."}])
+    texts, missed, lang = _run_fake_gemini(monkeypatch, tmp_path, reply, "zh")
+    assert texts == {0: "She climbs everything here.", 3: "Safe."}
+    assert missed == [1, 2]  # 1 trả rỗng, 2 bị bỏ sót
+    assert lang == "en"  # theo lời nói thật, không theo lựa chọn sai
+
+
+def test_gemini_all_empty_leaves_auto_language_for_whisper(monkeypatch, tmp_path):
+    assert _run_fake_gemini(monkeypatch, tmp_path, "[]", "auto") == ({}, [0, 1, 2, 3], None)
+
+
+# ---------------------------------------------------------------------------
+# TTS: câu lỗi không làm hỏng cả lượt
+# ---------------------------------------------------------------------------
+HOAI_MY = "vi-VN-HoaiMyNeural"
+AVA = "en-US-AvaMultilingualNeural"
+
+
+def _run_tts(monkeypatch, tmp_path, fails, n=8, voices=None, project_dir="p"):
+    """fails(voice, text, lần_gọi) -> True nếu lần gọi này lỗi."""
+    calls = []
+
+    async def fake_synth(text, voice_name, output_path, **kwargs):
+        calls.append((voice_name, text))
+        await asyncio.sleep(0)
+        if fails(voice_name, text, calls.count((voice_name, text))):
+            raise RuntimeError("ConnectionClosedBeforeAudio")
+        Path(output_path).write_bytes(voice_name.encode() * 20)
+
+    def copy(src, dst, *args):
+        Path(dst).write_bytes(Path(src).read_bytes())
+        return dst
+
+    monkeypatch.setattr(tts_service, "synthesize_edge_tts", fake_synth)
+    monkeypatch.setattr(tts_service, "_trim_outer_silence_mp3", copy)
+    monkeypatch.setattr(tts_service, "probe_audio_duration", lambda p: 0.8)
+    monkeypatch.setattr(tts_service, "build_dub_preview_track", lambda *a: "dub_preview.mp3")
+    monkeypatch.setattr(tts_service, "TTS_SEGMENT_CACHE_DIR", tmp_path / "cache")
+    voices = voices or [HOAI_MY] * n
+    segs = [
+        Segment(
+            id=f"s{i}", index=i + 1, start=i * 2.0, end=i * 2.0 + 1.0, vi_text=f"câu {i}", voice_name=v,
+            voice_preset="male_natural" if "NamMinh" in v else "female_natural",
+        )
+        for i, v in enumerate(voices)
+    ]
+    proj = Project(id="p", title="t", duration=n * 2.0, segments=segs)
+    proj.audio_mix.dub_mode = "multi_speaker"
+    pdir = tmp_path / project_dir
+    return tts_service.generate_all_tts(proj, pdir), calls, pdir
+
+
+def test_tts_flaky_line_is_retried(monkeypatch, tmp_path):
+    out, _, _ = _run_tts(monkeypatch, tmp_path, lambda v, t, k: t == "câu 3" and k == 1)
+    assert all(s.tts_file and s.voice_name == HOAI_MY for s in out.segments)
+
+
+def test_tts_one_broken_line_keeps_the_rest_and_the_voice(monkeypatch, tmp_path):
+    out, _, _ = _run_tts(monkeypatch, tmp_path, lambda v, t, k: t == "câu 3")
+    assert [s.index for s in out.segments if not s.tts_file] == [4]
+    assert {s.voice_name for s in out.segments} == {HOAI_MY}
+
+
+def test_tts_never_swaps_to_a_foreign_voice(monkeypatch, tmp_path):
+    # Giọng nữ chập chờn nặng: mỗi câu hỏng 3 vòng đầu, trừ câu 0
+    out, calls, _ = _run_tts(monkeypatch, tmp_path, lambda v, t, k: t != "câu 0" and k <= 3, n=10)
+    assert all(s.tts_file for s in out.segments)
+    assert {v for v, _ in calls} == {HOAI_MY}
+
+
+def test_tts_dead_voice_stops_early_and_is_not_replaced(monkeypatch, tmp_path):
+    voices = [HOAI_MY] * 40 + ["vi-VN-NamMinhNeural"] * 2
+    out, calls, _ = _run_tts(monkeypatch, tmp_path, lambda v, t, k: v == HOAI_MY, n=42, voices=voices)
+    assert [s.voice_name for s in out.segments] == voices
+    assert [bool(s.tts_file) for s in out.segments] == [False] * 40 + [True] * 2
+    assert sum(v == HOAI_MY for v, _ in calls) <= tts_service.DEAD_VOICE_FAILS + tts_service.TTS_CONCURRENCY
+
+
+def test_tts_old_projects_go_back_to_the_chosen_vietnamese_voice(monkeypatch, tmp_path):
+    out, _, pdir = _run_tts(monkeypatch, tmp_path, lambda *a: False, n=2, voices=[AVA, HOAI_MY])
+    assert {s.voice_name for s in out.segments} == {HOAI_MY}
+    out.segments[0].voice_name = AVA
+    one = tts_service.regenerate_single_segment(out, pdir, "s0")
+    assert one.segments[0].voice_name == HOAI_MY
+
+
+def test_tts_lines_bad_in_every_voice_do_not_block_untried_lines(monkeypatch, tmp_path):
+    broken = {"câu 0", "câu 1", "câu 2"}
+    out, _, _ = _run_tts(monkeypatch, tmp_path, lambda v, t, k: t in broken, n=14)
+    assert [s.index for s in out.segments if not s.tts_file] == [1, 2, 3]
+    assert {s.voice_name for s in out.segments} == {HOAI_MY}
+
+
+def test_tts_raises_when_nothing_works(monkeypatch, tmp_path):
+    with pytest.raises(RuntimeError, match="Không tạo được giọng"):
+        _run_tts(monkeypatch, tmp_path, lambda *a: True)
+
+
+# ---------------------------------------------------------------------------
+# Dịch: chuỗi nguồn dự phòng
+# ---------------------------------------------------------------------------
+def _run_translate(monkeypatch, openai_url="https://api.openai.com/v1", **replies):
+    used, logs = [], []
+
+    def fake(name):
+        def call(*args, **kwargs):
+            batch = args[0] if name == "mymemory" else args[1]
+            used.append((name, [s.id for s in batch]))
+            reply = replies.get(name, {})
+            if isinstance(reply, Exception):
+                raise reply
+            return {k: v for k, v in reply.items() if k in {s.id for s in batch}}
+
+        return call
+
+    monkeypatch.setattr(
+        translator,
+        "load_settings",
+        lambda: {
+            "translation_provider": "auto",
+            "gemini_api_key": "test",
+            "openai_api_key": "test",
+            "openai_base_url": openai_url,
+        },
+    )
+    for name, fn in (
+        ("gemini", "_translate_batch_gemini"),
+        ("openai", "_translate_batch_openai"),
+        ("google", "_translate_batch_google_free"),
+        ("mymemory", "_translate_batch_mymemory"),
+    ):
+        monkeypatch.setattr(translator, fn, fake(name))
+    segs = [
+        Segment(id="a", index=1, start=0, end=2, source_text="Hello there my friend"),
+        Segment(id="b", index=2, start=3, end=5, source_text="See you again tomorrow"),
+    ]
+    return translator.translate_segments(segs, source_language="en", log=logs.append), used, logs
+
+
+def test_translate_never_switches_to_paid_openai(monkeypatch):
+    err = RuntimeError("429 for https://x/y?key=SECRET123")
+    out, used, logs = _run_translate(monkeypatch, gemini=err, google={"a": "Chào bạn"}, mymemory={"b": "Mai gặp"})
+    assert [n for n, _ in used] == ["gemini", "google", "mymemory"]
+    assert used[-1] == ("mymemory", ["b"])  # chỉ gửi câu còn thiếu
+    assert all(s.vi_text for s in out)
+    assert "SECRET123" not in " ".join(logs)
+
+
+def test_translate_uses_compatible_router_before_google(monkeypatch):
+    _, used, _ = _run_translate(
+        monkeypatch,
+        openai_url="http://127.0.0.1:3001/v1",
+        gemini=RuntimeError("429"),
+        openai={"a": "Chào bạn", "b": "Mai gặp"},
+    )
+    assert [n for n, _ in used] == ["gemini", "openai"]
+
+
+def test_translate_reports_missing_lines_and_total_failure(monkeypatch):
+    out, _, logs = _run_translate(monkeypatch, gemini={"a": "Chào bạn"})
+    assert [bool(s.vi_text) for s in out] == [True, False]
+    assert any("#2" in m for m in logs)
+    with pytest.raises(RuntimeError, match="Mọi nguồn dịch"):
+        _run_translate(monkeypatch)
+
+
+def test_retranslate_failure_is_reported_and_keeps_old_text(monkeypatch):
+    monkeypatch.setattr(translator, "load_settings", lambda: {"translation_provider": "google_free"})
+    monkeypatch.setattr(translator, "_translate_batch_google_free", lambda *a, **k: {"a": "Chào bạn"})
+    monkeypatch.setattr(translator, "_translate_batch_mymemory", lambda *a, **k: {})
+    segs = [
+        Segment(id="a", index=1, start=0, end=2, source_text="Hello there my friend", vi_text="Cũ một"),
+        Segment(id="b", index=2, start=3, end=5, source_text="See you again tomorrow", vi_text="Cũ hai"),
+    ]
+    failed = []
+    out = translator.translate_segments(segs, source_language="en", failed=failed)
+    assert failed == [2]
+    assert out[1].vi_text == "Cũ hai"
+
+
+# ---------------------------------------------------------------------------
+# Nhịp đọc tự nhiên
+# ---------------------------------------------------------------------------
+def test_vi_budget_is_speakable_without_heavy_speedup():
+    for slot in (1.0, 1.5, 2.2, 3.3):
+        seg = Segment(id="a", index=1, start=0.0, end=slot)
+        nxt = Segment(id="b", index=2, start=slot, end=slot + 1)
+        b = translator._compute_segment_budget(seg, nxt, "vi")
+        assert (0.21 * b["max"] + 0.30) / slot <= 1.25  # 1.15 + sai số làm tròn
+        assert b["ideal"] <= b["max"]
+
+
+def test_condense_runs_second_round_only_for_lines_still_too_long(monkeypatch):
+    rounds = []
+
+    def condense(items, *args):
+        rounds.append([(i["id"], i["current_units"]) for i in items])
+        return {"a": "một hai ba", "b": "một hai ba bốn năm sáu bảy" if len(rounds) == 1 else "một hai ba"}
+
+    monkeypatch.setattr(translator, "_condense_overbudget_llm", condense)
+    long_line = "một hai ba bốn năm sáu bảy tám chín mười"
+    monkeypatch.setattr(
+        translator, "load_settings", lambda: {"translation_provider": "gemini", "gemini_api_key": "test"}
+    )
+    monkeypatch.setattr(translator, "_translate_batch_gemini", lambda *a, **k: {"a": long_line, "b": long_line})
+    segs = [
+        Segment(id="a", index=1, start=0, end=1, source_text="Hello there my friend"),
+        Segment(id="b", index=2, start=1, end=2, source_text="See you again tomorrow"),
+    ]
+    out = translator.translate_segments(segs, source_language="en")
+    assert rounds == [[("a", 10), ("b", 10)], [("b", 7)]]
+    assert [s.vi_text for s in out] == ["một hai ba"] * 2
+
+
+def test_inner_pauses_are_shortened_but_kept(tmp_path):
+    import subprocess
+
+    src, dst = tmp_path / "a.mp3", tmp_path / "b.mp3"
+    graph = "sine=300:d=0.6[a];anullsrc=r=44100:cl=mono,atrim=0:0.9[s];sine=300:d=0.6[b];[a][s][b]concat=n=3:v=0:a=1"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-filter_complex", graph, str(src)], check=True)
+    tts_service._shorten_inner_pauses(src, dst)
+    before, after = tts_service.probe_audio_duration(src), tts_service.probe_audio_duration(dst)
+    assert 0.5 < before - after < 0.8
+
+
+# ---------------------------------------------------------------------------
+# OCR: tìm vị trí phụ đề trước, dừng sớm khi không có chữ
+# ---------------------------------------------------------------------------
+def test_caption_band_ignores_logo_and_finds_changing_text():
+    texts = ["今天可以饱餐一顿了", "没想到这", "近日我发现一处妖市", "三位"]
+    rows = [(i, 0.10, 0.14, "logo频道") for i in range(8)]
+    rows += [(i, 0.88, 0.94, t) for i, t in enumerate(texts)]
+    rows += [(6, 0.40, 0.47, "照山楼")]
+    band, distinct, word_by_word = ocr_service._pick_caption_band(rows)
+    assert distinct == 4 and not word_by_word
+    assert 0.75 < band[0] < 0.88 and band[1] >= 0.94
+
+
+def test_caption_band_logo_only_means_no_caption():
+    assert ocr_service._pick_caption_band([(i, 0.9, 0.94, "logo") for i in range(5)]) == (None, 0, False)
+    assert ocr_service._pick_caption_band([]) == (None, 0, False)
+
+
+def test_caption_band_flags_word_by_word_text():
+    words = ["you", "golden", "She", "exact", "backpack"]
+    rows = [(i, 0.57, 0.61, w) for i, w in enumerate(words)]
+    assert ocr_service._pick_caption_band(rows)[1:] == (5, True)
+    rows = [(i, 0.57, 0.61, f"{w} is over there") for i, w in enumerate(words)]
+    assert ocr_service._pick_caption_band(rows)[2] is False
+
+
+def test_same_patch_rejects_new_white_text_with_similar_outline():
+    rng = np.random.default_rng(0)
+    dark = rng.integers(0, 60, (30, 120), dtype=np.uint8)
+    a, b = dark.copy(), dark.copy()
+    a[5:25, 5:60] = 255
+    b[5:25, 60:115] = 255
+    stroke = np.ones_like(a)  # viền trùng hoàn toàn: chỉ phần sáng mới cho thấy chữ đã đổi
+    assert not ocr_service._is_same_subtitle_patch(a, b, stroke, stroke)
+    moved_background = np.where(a == 255, 255, 180).astype(np.uint8)
+    assert ocr_service._is_same_subtitle_patch(a, moved_background, stroke, stroke)
+
+
+@pytest.fixture
+def tiny_video(tmp_path):
+    import subprocess
+
+    path = tmp_path / "v.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=d=6:s=320x180:r=10", str(path)], check=True
+    )
+    return path
+
+
+def _ocr(video, **kwargs):
+    return ocr_service.extract_ocr_subtitles(video, 320, 180, 6.0, [], "zh", None, None, True, **kwargs)
+
+
+def test_ocr_stops_early_without_caption_only_when_allowed(monkeypatch, tiny_video):
+    calls = []
+    monkeypatch.setattr(ocr_service, "_get_ocr_engine", lambda lang: lambda img, **k: (calls.append(1), (None, None))[1])
+    assert _ocr(tiny_video, skip_if_no_caption=True) == []
+    probe_only = len(calls)
+    assert probe_only == ocr_service.PROBE_MIN
+    assert _ocr(tiny_video) == []
+    assert len(calls) > 2 * probe_only  # chế độ chỉ OCR vẫn phải quét hết
+
+
+def test_ocr_error_midway_raises_instead_of_hanging(monkeypatch, tiny_video):
+    monkeypatch.setattr(ocr_service, "_locate_caption_band", lambda *a: (None, -1, False))
+
+    def broken(img, **kwargs):
+        raise ValueError("hỏng")
+
+    monkeypatch.setattr(ocr_service, "_get_ocr_engine", lambda lang: broken)
+    with pytest.raises(ValueError):
+        _ocr(tiny_video)
+
+
+def test_gemini_stt_gives_up_quickly_when_quota_is_gone(monkeypatch, tmp_path):
+    import subprocess
+    from types import SimpleNamespace
+
+    clock = [100.0]
+
+    def sleep(sec):
+        clock[0] += sec
+
+    monkeypatch.setattr(stt_service, "time", SimpleNamespace(sleep=sleep, monotonic=lambda: clock[0]))
+    monkeypatch.setattr(
+        stt_service.httpx.Client, "post", lambda self, url, **k: stt_service.httpx.Response(429, text="quota")
+    )
+    wav = tmp_path / "a.wav"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=d=40:r=16000", "-ac", "1", str(wav)], check=True
+    )
+    islands = [(float(i * 2), i * 2 + 1.5) for i in range(20)]
+    texts, missed, _ = stt_service._try_gemini_adts_batch_stt(
+        wav_path=wav,
+        aac_path=tmp_path / "a.aac",
+        islands=islands,
+        language="auto",
+        settings={"gemini_api_key": "test"},
+        progress_cb=None,
+    )
+    assert not texts and len(missed) == 20  # tất cả trả về cho Whisper
+    assert clock[0] - 100.0 < 120
+
+
+# ---------------------------------------------------------------------------
+# Giọng VieNeu chạy trên máy
+# ---------------------------------------------------------------------------
+def test_vieneu_reads_only_the_two_vietnamese_voices(monkeypatch):
+    monkeypatch.setattr(vieneu_tts.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.delenv("DOUYINDUB_VI_TTS", raising=False)
+    assert vieneu_tts.handles("vi-VN-HoaiMyNeural") and vieneu_tts.handles("vi-VN-NamMinhNeural")
+    assert not vieneu_tts.handles("zh-CN-XiaoxiaoNeural")
+    monkeypatch.setenv("DOUYINDUB_VI_TTS", "edge")
+    assert not vieneu_tts.handles("vi-VN-HoaiMyNeural")
+
+
+def test_changing_the_vieneu_speaker_invalidates_cached_audio(monkeypatch):
+    monkeypatch.setattr(vieneu_tts, "handles", lambda v: True)
+    before = tts_service._segment_raw_digest("chào", "vi-VN-NamMinhNeural", 0, 0)
+    monkeypatch.setitem(vieneu_tts.VOICES, "vi-VN-NamMinhNeural", "Người khác")
+    assert tts_service._segment_raw_digest("chào", "vi-VN-NamMinhNeural", 0, 0) != before
+
+
+def test_whisper_skips_missed_clips_that_already_have_a_subtitle():
+    islands = [(0.0, 1.0), (2.0, 3.0), (4.0, 5.0)]
+    ocr = [Segment(id="o1", index=1, start=2.3, end=3.0), Segment(id="o2", index=2, start=4.8, end=5.6)]
+    assert stt_service._without_subtitled([0, 1, 2], islands, ocr) == [0, 2]
+
+
+def test_second_male_voice_is_selectable_and_falls_back_on_edge(monkeypatch, tmp_path):
+    preset = get_preset("male_vinh")
+    assert Segment(id="a", index=1, start=0, end=1, voice_name=preset["voice_name"]).voice_name in vieneu_tts.VOICES
+    used = []
+
+    class Communicate:
+        def __init__(self, text, voice, **kwargs):
+            used.append(voice)
+
+        async def save(self, path):
+            Path(path).write_bytes(b"x" * 200)
+
+    monkeypatch.setattr(vieneu_tts, "handles", lambda v: False)
+    monkeypatch.setattr(voice_presets.edge_tts, "Communicate", Communicate)
+    asyncio.run(synthesize_edge_tts("Xin chào", preset["voice_name"], 0, 0, tmp_path / "a.mp3"))
+    assert used == ["vi-VN-NamMinhNeural"]
+
+
+def test_vieneu_line_becomes_mp3_with_the_requested_speed(monkeypatch, tmp_path):
+    class Model:
+        def infer(self, text, voice):
+            return voice
+
+        def save(self, audio, path):
+            with wave.open(path, "wb") as f:
+                f.setnchannels(1)
+                f.setsampwidth(2)
+                f.setframerate(48000)
+                f.writeframes(b"\x10\x20" * 48000)  # 1 giây
+
+    monkeypatch.setattr(vieneu_tts, "_model", Model())
+    monkeypatch.setattr(vieneu_tts, "handles", lambda v: True)
+    out = tmp_path / "a.mp3"
+    asyncio.run(synthesize_edge_tts("Xin chào", "vi-VN-HoaiMyNeural", 4, 25, out))
+    assert 0.75 < tts_service.probe_audio_duration(out) < 0.9
+    assert not out.with_suffix(".wav").exists()

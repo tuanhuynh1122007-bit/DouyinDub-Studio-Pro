@@ -8,9 +8,12 @@ import {
   Languages,
   Loader2,
   Mic,
+  Moon,
   PlusCircle,
   Settings,
+  SlidersHorizontal,
   Sparkles,
+  Sun,
   Upload,
   Video,
   Volume2,
@@ -18,6 +21,7 @@ import {
 } from 'lucide-react'
 import { api, mediaUrls } from '../api/client'
 import { getStylePresetsForTarget, TARGET_LANGUAGES } from '../constants/translationStyles'
+import { applyTheme, isLightTheme } from '../utils/theme'
 
 function TopBar({
   project,
@@ -41,6 +45,8 @@ function TopBar({
 }) {
   const [urlInput, setUrlInput] = useState('')
   const [mobileImportOpen, setMobileImportOpen] = useState(false)
+  const [optionsOpen, setOptionsOpen] = useState(false)
+  const [light, setLight] = useState(isLightTheme)
   const fileInputRef = useRef(null)
   const isBusy = Boolean(jobState && (jobState.status === 'queued' || jobState.status === 'running'))
 
@@ -84,17 +90,82 @@ function TopBar({
   const targetLangObj =
     TARGET_LANGUAGES.find((t) => t.id === (project?.target_language || 'vi')) || TARGET_LANGUAGES[0]
 
+  // Màn rộng: nằm ngay cạnh nút của bước. Màn hẹp: gom vào khung "Tùy chọn".
+  const sourceSelects = (cls) => (
+    <>
+      <select
+        value={sourceLang}
+        onChange={(e) => setSourceLang(e.target.value)}
+        disabled={isBusy}
+        className={`${cls} border-white/10 bg-slate-950/80 px-2.5 text-xs font-semibold text-slate-200 focus:outline-none`}
+        title="Ngôn ngữ gốc trong video"
+      >
+        <option value="auto">Tự động</option>
+        <option value="zh">Trung (zh)</option>
+        <option value="en">Anh (en)</option>
+        <option value="ja">Nhật (ja)</option>
+        <option value="ko">Hàn (ko)</option>
+      </select>
+      <select
+        value={extractMode}
+        onChange={(e) => setExtractMode(e.target.value)}
+        disabled={isBusy}
+        className={`${cls} lg:max-w-[165px] 2xl:max-w-[205px] border-white/10 bg-slate-950/60 px-2 text-xs font-medium text-amber-300 focus:outline-none`}
+        title="Chọn nguồn tách câu thoại & căn nhịp âm thanh"
+      >
+        <option value="hybrid_audio_ocr">Nghe giọng chuẩn + Khớp chữ</option>
+        <option value="whisper_only">Chuyên sâu Nghe giọng (Pro)</option>
+        <option value="auto_ocr">Ưu tiên Phụ đề (OCR)</option>
+        <option value="ocr_only">Chỉ quét Phụ đề hình</option>
+      </select>
+    </>
+  )
+
+  const targetSelects = (cls) => (
+    <>
+      <select
+        value={project?.target_language || 'vi'}
+        onChange={(e) => onChangeTargetLanguage?.(e.target.value)}
+        disabled={!project || isBusy}
+        className={`${cls} border-white/10 bg-slate-950/80 px-2.5 text-xs font-bold text-emerald-300 focus:outline-none disabled:opacity-50`}
+        title="Chọn ngôn ngữ dịch & lồng tiếng đích"
+      >
+        {TARGET_LANGUAGES.map((t) => (
+          <option key={t.id} value={t.id}>
+            {t.shortLabel}
+          </option>
+        ))}
+      </select>
+      <select
+        value={project?.translation_config?.style || 'auto_smooth'}
+        onChange={(e) => onChangeTranslationStyle?.(e.target.value)}
+        disabled={!project || isBusy}
+        className={`${cls} lg:max-w-[130px] 2xl:max-w-[165px] border-white/10 bg-slate-950/60 px-2 text-xs font-medium text-amber-200 focus:outline-none disabled:opacity-50`}
+        title="Chọn văn phong & xưng hô tự nhiên"
+      >
+        {getStylePresetsForTarget(project?.target_language || 'vi').map((p) => (
+          <option key={p.id} value={p.id}>
+            {p.shortLabel}
+          </option>
+        ))}
+        {(project?.target_language || 'vi') === 'vi' && (
+          <option value="custom">Tự chỉnh xưng hô...</option>
+        )}
+      </select>
+    </>
+  )
+
   return (
-    <header className="relative z-30 border-b border-white/10 bg-[#090d1a]/90 px-3 py-2.5 shadow-xl backdrop-blur-xl sm:px-4">
+    <header className="relative z-30 border-b border-white/10 bg-bar/90 px-3 py-2.5 shadow-xl backdrop-blur-xl sm:px-4">
       {/* Row 1: Brand + Import Bar (Desktop always visible; Mobile collapsible when project exists) + Actions */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
           {/* Brand Mark */}
           <div className="flex shrink-0 items-center gap-2.5 rounded-xl bg-gradient-to-br from-indigo-600 via-indigo-500 to-violet-600 px-3 py-2 shadow-lg shadow-indigo-500/20 ring-1 ring-white/15">
             <Sparkles className="h-4 w-4 text-white" />
-            <div className="leading-none">
+            <div className="leading-none max-[359px]:hidden">
               <div className="text-[13px] font-extrabold tracking-tight text-white">DouyinDub</div>
-              <div className="mt-0.5 text-[10px] font-semibold text-indigo-100/90">Studio Pro</div>
+              <div className="mt-0.5 text-[10px] font-semibold text-white/90">Studio Pro</div>
             </div>
           </div>
 
@@ -106,7 +177,7 @@ function TopBar({
               className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/10 bg-slate-900/90 px-3 text-xs font-semibold text-indigo-200 transition hover:bg-slate-800 md:hidden"
             >
               <PlusCircle className="h-3.5 w-3.5 text-indigo-400" />
-              <span>Nhập video mới</span>
+              <span className="whitespace-nowrap">Video mới</span>
               {mobileImportOpen ? (
                 <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
               ) : (
@@ -178,6 +249,17 @@ function TopBar({
 
           <button
             type="button"
+            onClick={() => {
+              applyTheme(!light)
+              setLight(!light)
+            }}
+            className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-slate-800/85 text-slate-300 transition hover:bg-slate-700 sm:h-10 sm:w-10"
+            title={light ? 'Chuyển sang giao diện tối' : 'Chuyển sang giao diện sáng'}
+          >
+            {light ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
+          </button>
+          <button
+            type="button"
             onClick={onOpenSettings}
             className="flex h-9 sm:h-10 items-center gap-1.5 rounded-xl border border-white/10 bg-slate-800/85 px-3 text-xs sm:text-[13px] font-semibold text-slate-200 transition hover:bg-slate-700"
             title="Cài đặt API Key, Cookies Douyin & Whisper"
@@ -222,8 +304,8 @@ function TopBar({
 
       {/* Row 2: Modern 4-Step Visual Stepper */}
       <div className="mt-2.5 border-t border-white/[0.08] pt-2.5">
-        <div className="no-scrollbar flex items-center justify-between gap-2 overflow-x-auto pb-0.5">
-          <div className="flex items-center gap-2">
+        <div className="no-scrollbar flex flex-wrap items-center justify-between gap-2 lg:flex-nowrap lg:overflow-x-auto lg:pb-0.5">
+          <div className="grid w-full grid-cols-[repeat(4,minmax(0,1fr))_auto] items-center gap-1.5 lg:flex lg:w-auto lg:shrink-0 lg:gap-2">
             {/* STEP 1: TRANSCRIBE / OCR */}
             <div
               className={`flex shrink-0 items-center overflow-hidden rounded-xl border transition ${
@@ -234,36 +316,12 @@ function TopBar({
                   : 'border-white/10 bg-slate-900/90'
               }`}
             >
-              <select
-                value={sourceLang}
-                onChange={(e) => setSourceLang(e.target.value)}
-                disabled={isBusy}
-                className="h-9 border-r border-white/10 bg-slate-950/80 px-2.5 text-xs font-semibold text-slate-200 focus:outline-none"
-                title="Ngôn ngữ gốc trong video"
-              >
-                <option value="zh">Trung (zh)</option>
-                <option value="en">Anh (en)</option>
-                <option value="ja">Nhật (ja)</option>
-                <option value="ko">Hàn (ko)</option>
-                <option value="auto">Tự động</option>
-              </select>
-              <select
-                value={extractMode}
-                onChange={(e) => setExtractMode(e.target.value)}
-                disabled={isBusy}
-                className="h-9 max-w-[205px] border-r border-white/10 bg-slate-950/60 px-2 text-xs font-medium text-amber-300 focus:outline-none"
-                title="Chọn nguồn tách câu thoại & căn nhịp âm thanh"
-              >
-                <option value="hybrid_audio_ocr">Nghe giọng chuẩn + Khớp chữ</option>
-                <option value="whisper_only">Chuyên sâu Nghe giọng (Pro)</option>
-                <option value="auto_ocr">Ưu tiên Phụ đề (OCR)</option>
-                <option value="ocr_only">Chỉ quét Phụ đề hình</option>
-              </select>
+              {sourceSelects('hidden lg:block h-9 border-r')}
               <button
                 type="button"
                 disabled={!project || isBusy}
                 onClick={onTranscribe}
-                className="flex h-9 items-center gap-1.5 px-3 text-xs sm:text-[13px] font-bold text-slate-100 transition hover:bg-indigo-600/80 disabled:cursor-not-allowed disabled:opacity-40"
+                className="studio-step flex h-9 items-center gap-1.5 px-3 text-xs sm:text-[13px] font-bold text-slate-100 transition hover:bg-indigo-600/80 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {activeJobType === 'transcribe' ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
@@ -274,17 +332,17 @@ function TopBar({
                     1
                   </span>
                 )}
-                <Mic className="h-3.5 w-3.5 text-sky-400 hidden sm:inline" />
+                <Mic className="h-3.5 w-3.5 text-sky-400 hidden lg:inline" />
                 <span>Tách lời</span>
                 {stepStats.total > 0 && (
-                  <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                  <span className="hidden rounded-full bg-emerald-500/15 px-1.5 lg:inline py-0.5 text-[10px] font-bold text-emerald-300">
                     {stepStats.total}
                   </span>
                 )}
               </button>
             </div>
 
-            <div className="h-[2px] w-3 shrink-0 rounded-full bg-slate-700" />
+            <div className="hidden h-[2px] w-3 shrink-0 lg:block rounded-full bg-slate-700" />
 
             {/* STEP 2: TRANSLATE */}
             <div
@@ -296,40 +354,12 @@ function TopBar({
                   : 'border-white/10 bg-slate-900/90'
               }`}
             >
-              <select
-                value={project?.target_language || 'vi'}
-                onChange={(e) => onChangeTargetLanguage?.(e.target.value)}
-                disabled={!project || isBusy}
-                className="h-9 border-r border-white/10 bg-slate-950/80 px-2.5 text-xs font-bold text-emerald-300 focus:outline-none disabled:opacity-50"
-                title="Chọn ngôn ngữ dịch & lồng tiếng đích"
-              >
-                {TARGET_LANGUAGES.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.shortLabel}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={project?.translation_config?.style || 'auto_smooth'}
-                onChange={(e) => onChangeTranslationStyle?.(e.target.value)}
-                disabled={!project || isBusy}
-                className="h-9 max-w-[165px] border-r border-white/10 bg-slate-950/60 px-2 text-xs font-medium text-amber-200 focus:outline-none disabled:opacity-50"
-                title="Chọn văn phong & xưng hô tự nhiên"
-              >
-                {getStylePresetsForTarget(project?.target_language || 'vi').map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.shortLabel}
-                  </option>
-                ))}
-                {(project?.target_language || 'vi') === 'vi' && (
-                  <option value="custom">Tự chỉnh xưng hô...</option>
-                )}
-              </select>
+              {targetSelects('hidden lg:block h-9 border-r')}
               <button
                 type="button"
                 disabled={!project || !stepStats.total || isBusy}
                 onClick={onTranslate}
-                className="flex h-9 items-center gap-1.5 px-3 text-xs sm:text-[13px] font-bold text-slate-100 transition hover:bg-indigo-600/80 disabled:cursor-not-allowed disabled:opacity-40"
+                className="studio-step flex h-9 items-center gap-1.5 px-3 text-xs sm:text-[13px] font-bold text-slate-100 transition hover:bg-indigo-600/80 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {activeJobType === 'translate' ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
@@ -340,29 +370,29 @@ function TopBar({
                     2
                   </span>
                 )}
-                <Languages className="h-3.5 w-3.5 text-amber-400 hidden sm:inline" />
+                <Languages className="h-3.5 w-3.5 text-amber-400 hidden lg:inline" />
                 <span>{targetLangObj.buttonText.replace(/^2\.\s*/, '')}</span>
                 {stepStats.translated > 0 && (
-                  <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                  <span className="hidden rounded-full bg-emerald-500/15 px-1.5 lg:inline py-0.5 text-[10px] font-bold text-emerald-300">
                     {stepStats.translated}/{stepStats.total}
                   </span>
                 )}
               </button>
             </div>
 
-            <div className="h-[2px] w-3 shrink-0 rounded-full bg-slate-700" />
+            <div className="hidden h-[2px] w-3 shrink-0 lg:block rounded-full bg-slate-700" />
 
             {/* STEP 3: GENERATE TTS */}
             <button
               type="button"
               disabled={!project || !stepStats.total || isBusy}
               onClick={onGenerateTts}
-              className={`flex h-9 shrink-0 items-center gap-1.5 rounded-xl border px-3.5 text-xs sm:text-[13px] font-bold text-slate-100 transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              className={`studio-step flex h-9 shrink-0 items-center gap-1.5 rounded-xl border px-3.5 text-xs sm:text-[13px] font-bold text-slate-100 transition disabled:cursor-not-allowed disabled:opacity-40 ${
                 activeJobType === 'tts_all'
                   ? 'border-violet-400/70 bg-violet-950/40 ring-2 ring-violet-500/20'
                   : stepStats.hasDub
-                  ? 'border-emerald-500/35 bg-slate-900/90 hover:bg-indigo-600/80'
-                  : 'border-white/10 bg-slate-900/90 hover:border-indigo-400/50 hover:bg-indigo-600/80'
+                  ? 'border-emerald-500/35 bg-slate-900/90 hover:bg-indigo-600/80 hover:text-white'
+                  : 'border-white/10 bg-slate-900/90 hover:border-indigo-400/50 hover:bg-indigo-600/80 hover:text-white'
               }`}
             >
               {activeJobType === 'tts_all' ? (
@@ -374,25 +404,44 @@ function TopBar({
                   3
                 </span>
               )}
-              <Volume2 className="h-3.5 w-3.5 text-violet-400 hidden sm:inline" />
-              <span>Tạo lồng tiếng</span>
+              <Volume2 className="h-3.5 w-3.5 text-violet-400 hidden lg:inline" />
+              <span>
+                <span className="hidden lg:inline">Tạo </span>
+                <span className="max-lg:inline-block max-lg:first-letter:uppercase">lồng tiếng</span>
+              </span>
             </button>
 
-            <div className="h-[2px] w-3 shrink-0 rounded-full bg-slate-700" />
+            <div className="hidden h-[2px] w-3 shrink-0 lg:block rounded-full bg-slate-700" />
 
             {/* STEP 4: RENDER MP4 */}
             <button
               type="button"
               disabled={!project || isBusy}
               onClick={onRender}
-              className="flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-500 px-4 text-xs sm:text-[13px] font-extrabold text-white shadow-lg shadow-emerald-600/20 transition hover:from-emerald-500 hover:to-teal-400 disabled:cursor-not-allowed disabled:opacity-40"
+              className="studio-step flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-700 to-teal-600 px-4 text-xs sm:text-[13px] font-extrabold text-white shadow-lg shadow-emerald-600/20 transition hover:from-emerald-600 hover:to-teal-500 disabled:cursor-not-allowed disabled:opacity-40"
             >
               {activeJobType === 'render' ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
                 <Wand2 className="h-4 w-4" />
               )}
-              <span>4. Xuất MP4</span>
+              <span>
+                <span className="hidden lg:inline">4. </span>Xuất MP4
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setOptionsOpen((v) => !v)}
+              aria-expanded={optionsOpen}
+              className={`studio-step flex items-center rounded-xl border font-semibold transition lg:hidden ${
+                optionsOpen
+                  ? 'border-indigo-400/70 bg-indigo-500/20 text-indigo-200'
+                  : 'border-white/10 bg-slate-800/85 text-slate-300'
+              }`}
+            >
+              <SlidersHorizontal className="h-4 w-4" />
+              <span>Tùy chọn</span>
             </button>
           </div>
 
@@ -425,13 +474,20 @@ function TopBar({
                     title="Mở thư mục chứa file xuất trên máy tính"
                   >
                     <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
-                    <span className="hidden xl:inline">Mở thư mục</span>
+                    <span className="hidden 2xl:inline">Mở thư mục</span>
                   </button>
                 </>
               )}
             </div>
           )}
         </div>
+
+        {optionsOpen && (
+          <div className="mt-2 grid grid-cols-2 gap-2 lg:hidden">
+            {sourceSelects('h-11 w-full min-w-0 rounded-xl border')}
+            {targetSelects('h-11 w-full min-w-0 rounded-xl border')}
+          </div>
+        )}
 
         {/* Live Animated Job Progress Stepper Bar */}
         {isBusy && (

@@ -382,15 +382,15 @@ export default function VideoCanvas({
     const pw = Math.max(16, project?.width || 1080)
     const ph = Math.max(16, project?.height || 1920)
     const pad = isFullscreen ? 0 : 8
-    const availW = Math.max(120, containerSize.width - pad)
-    const availH = Math.max(120, containerSize.height - pad)
+    const availW = Math.max(60, containerSize.width - pad)
+    const availH = Math.max(60, containerSize.height - pad)
     const quarterTurn = viewRotationDeg === 90 || viewRotationDeg === 270
     const scale = quarterTurn
       ? Math.min(availW / ph, availH / pw)
       : Math.min(availW / pw, availH / ph)
     return {
-      width: Math.max(100, Math.floor(pw * scale)),
-      height: Math.max(100, Math.floor(ph * scale)),
+      width: Math.max(1, Math.floor(pw * scale)),
+      height: Math.max(1, Math.floor(ph * scale)),
     }
   }, [containerSize.width, containerSize.height, isFullscreen, project?.width, project?.height, viewRotationDeg])
 
@@ -826,7 +826,7 @@ export default function VideoCanvas({
       onMouseMove={isFullscreen ? wakeFullscreenHud : undefined}
       className={
         isFullscreen
-          ? 'fixed inset-0 z-[200] flex h-[100dvh] w-[100dvw] flex-col bg-black select-none'
+          ? 'on-video fixed inset-0 z-[200] flex h-[100dvh] w-[100dvw] flex-col bg-black select-none'
           : 'studio-glass flex min-h-0 flex-1 flex-col rounded-2xl p-2 sm:p-3'
       }
     >
@@ -848,7 +848,8 @@ export default function VideoCanvas({
             </span>
           )}
           <span className="rounded-lg border border-white/10 bg-slate-900/90 px-2.5 py-1 font-mono text-xs font-bold text-indigo-300">
-            {project.width}×{project.height} · {project.fps} FPS
+            {project.width}×{project.height}
+            <span className={isFullscreen ? '' : 'hidden sm:inline'}> · {project.fps} FPS</span>
           </span>
           {previewMode === 'live' && hasDubPreview && (
             <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-300">
@@ -937,10 +938,10 @@ export default function VideoCanvas({
           <button
             type="button"
             onClick={toggleFullscreen}
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-bold transition ${
+            className={`items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-bold transition ${
               isFullscreen
-                ? 'border-white/20 bg-slate-900/90 text-white hover:bg-slate-800'
-                : 'border-indigo-500/35 bg-indigo-600/20 text-indigo-200 hover:bg-indigo-600/35'
+                ? 'inline-flex border-white/20 bg-slate-900/90 text-white hover:bg-slate-800'
+                : 'hidden border-indigo-500/35 bg-indigo-600/20 text-indigo-200 hover:bg-indigo-600/35 sm:inline-flex'
             }`}
             title={isFullscreen ? 'Thoát toàn màn hình (Esc)' : 'Phóng to toàn màn hình'}
           >
@@ -952,8 +953,7 @@ export default function VideoCanvas({
             ) : (
               <>
                 <Maximize className="h-3.5 w-3.5 text-indigo-300" />
-                <span className="hidden sm:inline">Full màn hình</span>
-                <span className="sm:hidden">Full</span>
+                <span>Full màn hình</span>
               </>
             )}
           </button>
@@ -965,10 +965,10 @@ export default function VideoCanvas({
         ref={outerBoxRef}
         onPointerDown={handleStagePointerDown}
         onPointerUp={handleStagePointerUp}
-        className={`relative flex flex-1 items-center justify-center overflow-hidden bg-black/95 ${
+        className={`on-video relative flex flex-1 items-center justify-center overflow-hidden bg-black/95 ${
           isFullscreen
             ? 'min-h-0 w-full'
-            : 'min-h-[120px] sm:min-h-[190px] rounded-xl border border-white/[0.06]'
+            : 'min-h-[120px] sm:min-h-[190px] [@media(max-height:520px)]:min-h-0 rounded-xl border border-white/[0.06]'
         }`}
       >
         <div

@@ -12,6 +12,7 @@ def utc_now_iso() -> str:
 VoiceName = Literal[
     "vi-VN-HoaiMyNeural",
     "vi-VN-NamMinhNeural",
+    "vi-VN-XuanVinhNeural",  # chỉ có ở VieNeu
     "ja-JP-NanamiNeural",
     "ja-JP-KeitaNeural",
     "en-US-JennyNeural",
@@ -24,6 +25,8 @@ VoiceName = Literal[
     "zh-CN-XiaoyiNeural",
     "zh-CN-YunxiNeural",
     "zh-CN-YunjianNeural",
+    "en-US-AvaMultilingualNeural",
+    "en-US-AndrewMultilingualNeural",
 ]
 TargetLanguage = Literal["vi", "zh", "ja", "en"]
 GenderType = Literal["male", "female"]
@@ -158,7 +161,7 @@ class ImportUrlRequest(BaseModel):
 
 
 class TranscribeRequest(BaseModel):
-    language: str = "zh"
+    language: str = "auto"
     whisper_model: Optional[str] = None
     mode: Literal["auto_ocr", "hybrid_audio_ocr", "ocr_only", "whisper_only"] = "auto_ocr"
 

@@ -43,6 +43,7 @@ from services.ocr_service import extract_ocr_subtitles
 from services.renderer import render_project_mp4
 from services.stt_service import (
     align_audio_with_ocr_segments,
+    detect_text_language,
     detect_whisper_device,
     extract_wav_16k,
     split_long_source_segments,
@@ -429,14 +430,6 @@ def run_transcribe(project_id: str, req: TranscribeRequest):
             )
 
             with ThreadPoolExecutor(max_workers=2) as hybrid_pool:
-                fut_audio = hybrid_pool.submit(
-                    transcribe_video,
-                    project_dir,
-                    req.language,
-                    req.whisper_model,
-                    log,
-                    lambda p, m: _prog(min(74, max(10, int(p * 0.85))), m),
-                )
                 fut_ocr = hybrid_pool.submit(
                     extract_ocr_subtitles,
                     video_path,
@@ -448,6 +441,16 @@ def run_transcribe(project_id: str, req: TranscribeRequest):
                     log,
                     None,
                     True,
+                    True,
+                )
+                fut_audio = hybrid_pool.submit(
+                    transcribe_video,
+                    project_dir,
+                    req.language,
+                    req.whisper_model,
+                    log,
+                    lambda p, m: _prog(min(74, max(10, int(p * 0.85))), m),
+                    fut_ocr.result,
                 )
                 audio_segs, detected_lang = fut_audio.result()
                 try:
@@ -477,6 +480,7 @@ def run_transcribe(project_id: str, req: TranscribeRequest):
                     language=req.language or project.language or "zh",
                     log=log,
                     progress_cb=_prog,
+                    skip_if_no_caption=req.mode == "auto_ocr",
                 )
             )
             if req.mode == "ocr_only" or len(ocr_segs) >= 2:
@@ -509,7 +513,9 @@ def run_transcribe(project_id: str, req: TranscribeRequest):
             analyzed = segments
 
         fresh = job_manager.load_project(project_id)
-        fresh.language = detected_lang if detected_lang != "auto" else "zh"
+        if detected_lang == "auto":
+            detected_lang = detect_text_language(" ".join(s.source_text for s in analyzed)) or "zh"
+        fresh.language = detected_lang
         fresh.segments = analyzed
         if fresh.dub_preview_file:
             try:
@@ -553,6 +559,7 @@ def run_translate(project_id: str, req: TranslateRequest):
             fresh.translation_config = req.translation_config
         fresh.target_language = target_lang
         ctx = req.context_note or cfg.context_note or fresh.title or ""
+        failed: list[int] = []
         updated_segs = translate_segments(
             fresh.segments,
             segment_ids=req.segment_ids,
@@ -562,10 +569,11 @@ def run_translate(project_id: str, req: TranslateRequest):
             target_language=target_lang,
             title=fresh.title or "",
             log=log,
+            failed=failed,
         )
         fresh.segments = updated_segs
         job_manager.save_project(fresh)
-        return {"project": fresh.model_dump()}
+        return {"project": fresh.model_dump(), "untranslated": len(failed)}
 
     job_manager.run_in_background(job.id, _task)
     return {"job_id": job.id}

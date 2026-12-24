@@ -1,7 +1,10 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App.jsx'
+import { applyTheme, isLightTheme } from './utils/theme'
 import './index.css'
+
+applyTheme(isLightTheme()) // đồng bộ màu thanh trạng thái điện thoại với chế độ đã lưu
 
 class ErrorBoundary extends React.Component {
   constructor(props) {

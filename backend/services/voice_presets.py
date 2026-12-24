@@ -8,6 +8,7 @@ from typing import Optional
 import edge_tts
 
 from config import VOICE_PREVIEW_CACHE_DIR
+from services import vieneu_tts
 
 VOICE_PRESETS: dict[str, dict] = {
     # --- Vietnamese (vi) ---
@@ -54,12 +55,22 @@ VOICE_PRESETS: dict[str, dict] = {
     "male_natural": {
         "id": "male_natural",
         "language": "vi",
-        "label": "Nam tự nhiên",
+        "label": "Nam tự nhiên (Hải Đăng)",
         "gender": "male",
         "voice_name": "vi-VN-NamMinhNeural",
         "pitch_hz": 0,
         "rate_pct": 0,
         "description": "Giọng nam chuẩn, rõ chữ, dễ nghe",
+    },
+    "male_vinh": {
+        "id": "male_vinh",
+        "language": "vi",
+        "label": "Nam Xuân Vĩnh",
+        "gender": "male",
+        "voice_name": "vi-VN-XuanVinhNeural",
+        "pitch_hz": 0,
+        "rate_pct": 0,
+        "description": "Giọng nam miền Bắc thứ hai, đọc tự nhiên",
     },
     "male_story": {
         "id": "male_story",
@@ -292,11 +303,16 @@ async def synthesize_edge_tts(
     # Nếu giọng VI/EN nhưng câu chữ thuần CJK chưa dịch -> chuyển tạm sang giọng CJK tương ứng để không lỗi NoAudioReceived
     eff_voice = voice_name
     if eff_voice.startswith(("vi-", "en-")) and not re.search(r"[A-Za-zÀ-ỹ0-9]", clean_text):
-        is_male = any(k in eff_voice for k in ("NamMinh", "Guy", "Andrew", "Christopher", "Keita", "Yunxi", "Yunjian"))
+        is_male = any(k in eff_voice for k in ("NamMinh", "XuanVinh", "Guy", "Andrew", "Christopher", "Keita", "Yunxi", "Yunjian"))
         if re.search(r"[\u3040-\u30ff]", clean_text):
             eff_voice = "ja-JP-KeitaNeural" if is_male else "ja-JP-NanamiNeural"
         elif re.search(r"[\u4e00-\u9fff]", clean_text):
             eff_voice = "zh-CN-YunxiNeural" if is_male else "zh-CN-XiaoxiaoNeural"
+
+    if vieneu_tts.handles(eff_voice):
+        return await vieneu_tts.synthesize(clean_text, eff_voice, pitch_hz, rate_pct, output_path)
+    if eff_voice == "vi-VN-XuanVinhNeural":  # Edge không có giọng này
+        eff_voice = "vi-VN-NamMinhNeural"
 
     rate_str = format_rate(rate_pct)
     pitch_str = format_pitch(pitch_hz)
@@ -304,13 +320,11 @@ async def synthesize_edge_tts(
     last_exc: Optional[Exception] = None
     for attempt in range(max_retries):
         try:
-            use_rate = "+0%" if attempt == max_retries - 1 else rate_str
-            use_pitch = "+0Hz" if attempt == max_retries - 1 else pitch_str
             communicate = edge_tts.Communicate(
                 text=clean_text,
                 voice=eff_voice,
-                rate=use_rate,
-                pitch=use_pitch,
+                rate=rate_str,
+                pitch=pitch_str,
             )
             await asyncio.wait_for(communicate.save(str(output_path)), timeout=18.0)
             if output_path.exists() and output_path.stat().st_size > 128:
@@ -321,7 +335,7 @@ async def synthesize_edge_tts(
             if attempt < max_retries - 1:
                 await asyncio.sleep(0.75 * (attempt + 1))
 
-    raise RuntimeError(f"Edge-TTS thất bại sau {max_retries} lần thử: {last_exc}")
+    raise RuntimeError(f"Edge-TTS thất bại sau {max_retries} lần thử: {type(last_exc).__name__}: {str(last_exc)[:70]}")
 
 
 async def preview_voice(
@@ -342,6 +356,8 @@ async def preview_voice(
     locale_prefix = "-".join((voice_name or "vi-VN").split("-")[:2])
     sample_text = (text or "").strip() or default_samples.get(locale_prefix, default_samples["vi-VN"])
     key = f"{voice_name}|{format_pitch(pitch_hz)}|{format_rate(rate_pct)}|{sample_text}"
+    if vieneu_tts.handles(voice_name):
+        key = f"vieneu:{vieneu_tts.VOICES[voice_name]}|{key}"  # đổi người đọc thì không dùng lại file cũ
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
     cache_path = VOICE_PREVIEW_CACHE_DIR / f"preview_{digest}.mp3"
     if cache_path.exists() and cache_path.stat().st_size > 512:

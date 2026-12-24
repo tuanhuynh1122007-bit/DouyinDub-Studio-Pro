@@ -18,3 +18,15 @@ export function isDesktopStudioViewport(width, height, isStandalone = false) {
   if (isStandalone && shortSide < 600) return false
   return w >= 1024 && h >= 560
 }
+
+const hasSpeakableText = (s) => /[\p{L}\p{N}]/u.test(s.vi_text || s.source_text || '')
+
+export function describeTtsResult(segments = []) {
+  const missing = segments.filter((s) => !s.tts_file && hasSpeakableText(s))
+  if (!missing.length) return { ok: true, message: '' }
+  const names = missing.slice(0, 8).map((s) => `#${s.index}`).join(', ')
+  return {
+    ok: false,
+    message: `${missing.length} câu chưa có giọng (${names}${missing.length > 8 ? '...' : ''}). Bấm tạo giọng lần nữa để chỉ làm các câu này.`,
+  }
+}

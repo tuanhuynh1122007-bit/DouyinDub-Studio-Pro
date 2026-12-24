@@ -6,20 +6,37 @@ import json
 import re
 import shutil
 import subprocess
+from collections import Counter
 from pathlib import Path
 from typing import Callable, Optional
+from weakref import WeakKeyDictionary
 
 import numpy as np
 
 from config import TTS_SEGMENT_CACHE_DIR, get_subprocess_env
 from models.schemas import Project, Segment
+from services import vieneu_tts
 from services.renderer import get_filter_complex_file_flag
-from services.voice_presets import format_pitch, format_rate, get_preset, synthesize_edge_tts
+from services.voice_presets import (
+    format_pitch,
+    format_rate,
+    get_preset,
+    synthesize_edge_tts,
+)
 
 MAX_SAFE_ATEMPO = 1.32
 GENTLE_LIPSYNC_ATEMPO = 1.22
-TTS_CONCURRENCY = 3
-_TTS_CACHE_LOCKS: dict[str, asyncio.Lock] = {}
+TTS_CONCURRENCY = 12  # máy chủ giọng Việt hay treo ~12s rồi ngắt; đo thật: gọi 12 luồng không làm tỉ lệ hỏng tăng
+TTS_ROUNDS = 4  # mỗi vòng một câu tự thử 4 lần
+DEAD_VOICE_FAILS = 6  # hỏng từng này câu mà chưa câu nào được -> coi như mất dịch vụ, thôi thử tiếp
+# Bản trước từng tự đổi sang các giọng này; giữ tên để trả dự án cũ về đúng giọng đã chọn
+_OLD_BACKUP_VOICES = ("en-US-AvaMultilingualNeural", "en-US-AndrewMultilingualNeural")
+# asyncio.Lock gắn với event loop; mỗi lần chạy có loop riêng
+_TTS_CACHE_LOCKS: WeakKeyDictionary = WeakKeyDictionary()
+
+
+class _VoiceDown(RuntimeError):
+    """Câu chưa được thử vì giọng đã bị ngắt."""
 
 
 def _trim_outer_silence_mp3(src_mp3: Path, dst_mp3: Path) -> Path:
@@ -119,17 +136,33 @@ def _trim_outer_silence_mp3(src_mp3: Path, dst_mp3: Path) -> Path:
     return dst_mp3
 
 
+def _shorten_inner_pauses(src_mp3: Path, dst_mp3: Path) -> Path:
+    """Rút quãng nghỉ giữa câu còn tối đa 0.22s; chỉ dùng khi câu dài hơn khung, để đỡ phải ép đọc nhanh."""
+    # ffmpeg giữ lại stop_duration + stop_silence
+    res = subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error", "-i", str(src_mp3),
+            "-af", "silenceremove=stop_periods=-1:stop_duration=0.11:stop_silence=0.11:stop_threshold=-42dB",
+            "-c:a", "libmp3lame", "-q:a", "2", str(dst_mp3),
+        ],
+        capture_output=True,
+        env=get_subprocess_env(),
+    )  # fmt: skip
+    if res.returncode != 0 or not dst_mp3.exists() or dst_mp3.stat().st_size < 128:
+        shutil.copy2(src_mp3, dst_mp3)
+    return dst_mp3
+
+
 def _segment_raw_digest(text: str, voice_name: str, pitch_hz: int, rate_pct: int) -> str:
     key = f"{voice_name}|{format_pitch(pitch_hz)}|{format_rate(rate_pct)}|{text.strip()}"
+    if vieneu_tts.handles(voice_name):
+        key = f"vieneu:{vieneu_tts.VOICES[voice_name]}|{key}"  # đổi người đọc thì không dùng lại file cũ
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
 
 
 def _get_cache_lock(digest: str) -> asyncio.Lock:
-    lock = _TTS_CACHE_LOCKS.get(digest)
-    if lock is None:
-        lock = asyncio.Lock()
-        _TTS_CACHE_LOCKS[digest] = lock
-    return lock
+    locks = _TTS_CACHE_LOCKS.setdefault(asyncio.get_running_loop(), {})
+    return locks.setdefault(digest, asyncio.Lock())
 
 
 def _load_tts_meta(tts_dir: Path) -> dict:
@@ -201,6 +234,12 @@ def _apply_atempo(src_mp3: Path, dst_mp3: Path, tempo: float) -> Path:
     return dst_mp3
 
 
+def _restore_chosen_voice(seg: Segment) -> Segment:
+    if seg.voice_name not in _OLD_BACKUP_VOICES:
+        return seg
+    return seg.model_copy(update={"voice_name": get_preset(seg.voice_preset)["voice_name"]})
+
+
 async def _generate_segment_audio(
     seg: Segment,
     next_seg: Optional[Segment],
@@ -229,7 +268,7 @@ async def _generate_segment_audio(
 
     natural_tail = min(0.40, max(0.0, hard_max_slot - base_slot))
     target_slot = base_slot + natural_tail
-    slot_key = f"v2:{base_slot:.3f}:{hard_max_slot:.3f}"
+    slot_key = f"v3:{base_slot:.3f}:{hard_max_slot:.3f}"
 
     digest = _segment_raw_digest(text, updated.voice_name, updated.pitch_hz, updated.rate_pct)
     final_mp3 = tts_dir / f"seg_{updated.id}.mp3"
@@ -274,6 +313,15 @@ async def _generate_segment_audio(
                 tmp_trim.unlink(missing_ok=True)
 
     raw_dur = await asyncio.to_thread(probe_audio_duration, cached_raw)
+    if raw_dur > target_slot:
+        tight = TTS_SEGMENT_CACHE_DIR / f"tight_v1_{digest}.mp3"
+        async with lock:
+            if not tight.exists():
+                tmp_tight = tight.with_suffix(".tmp.mp3")
+                await asyncio.to_thread(_shorten_inner_pauses, cached_raw, tmp_tight)
+                tmp_tight.replace(tight)
+        cached_raw = tight
+        raw_dur = await asyncio.to_thread(probe_audio_duration, cached_raw)
 
     if raw_dur <= target_slot or raw_dur <= 0.0:
         tmp_final = tts_dir / f"seg_{updated.id}.tmp.mp3"
@@ -465,44 +513,91 @@ def generate_all_tts(
         if log:
             log(f"Chế độ Full 1 giọng: áp dụng '{preset['label']}' cho toàn bộ {len(ordered)} câu.")
 
+    ordered = [_restore_chosen_voice(s) for s in ordered]
+
     total = len(ordered)
     meta_cache = _load_tts_meta(tts_dir)
     next_meta: dict = {}
 
     async def _runner() -> tuple[list[Segment], int]:
         sem = asyncio.Semaphore(TTS_CONCURRENCY)
-        done_count = 0
+        done: set[int] = set()
         cache_hits = 0
-        results: list[Optional[Segment]] = [None] * total
-        progress_lock = asyncio.Lock()
+        results: list[Segment] = list(ordered)
+        errors: dict[int, Exception] = {}
+        ok_by_voice: Counter = Counter()
+        fail_by_voice: Counter = Counter()
 
         async def _worker(idx: int, seg: Segment):
-            nonlocal done_count, cache_hits
+            nonlocal cache_hits
             nxt = ordered[idx + 1] if idx + 1 < total else None
+            voice = seg.voice_name
+            hit = False
             async with sem:
-                updated, hit, seg_meta = await _generate_segment_audio(
-                    seg, nxt, project.duration, tts_dir, meta_cache=meta_cache
-                )
+                try:
+                    if fail_by_voice[voice] >= DEAD_VOICE_FAILS and not ok_by_voice[voice]:
+                        raise _VoiceDown(f"Giọng {voice} đang hỏng")
+                    updated, hit, seg_meta = await _generate_segment_audio(
+                        seg, nxt, project.duration, tts_dir, meta_cache=meta_cache
+                    )
+                    errors.pop(idx, None)
+                    if seg_meta is not None:
+                        ok_by_voice[voice] += 1
+                        # File seg_*.mp3 vừa bị ghi đè nên cache cũ của câu này hết đúng
+                        meta_cache[seg.id] = next_meta[seg.id] = seg_meta
+                except Exception as exc:
+                    if isinstance(exc, _VoiceDown):
+                        errors.setdefault(idx, exc)  # giữ lỗi thật nếu câu này đã từng được thử
+                    else:
+                        fail_by_voice[voice] += 1
+                        errors[idx] = exc
+                    next_meta.pop(seg.id, None)
+                    updated = seg.model_copy(
+                        update={"tts_file": None, "tts_duration": 0.0, "applied_tempo": 1.0, "overflow": False}
+                    )
             results[idx] = updated
-            if seg_meta is not None:
-                next_meta[updated.id] = seg_meta
-            async with progress_lock:
-                done_count += 1
-                if hit:
-                    cache_hits += 1
-                if progress_cb:
-                    pct = int(5 + (done_count / max(1, total)) * 80)
-                    progress_cb(pct, f"Đang tạo giọng câu {done_count}/{total}...")
-                if log:
+            done.add(idx)
+            if hit:
+                cache_hits += 1
+            if progress_cb:
+                pct = int(5 + (len(done) / max(1, total)) * 80)
+                step = f"Đang tạo giọng câu {len(done)}/{total}..."
+                if len(done) == total and errors:
+                    step = f"Máy chủ giọng đang chập chờn, thử lại {len(errors)} câu..."
+                progress_cb(pct, step)
+            if log:
+                if idx in errors:
+                    log(f"Câu #{idx + 1}: lỗi giọng ({errors[idx]})")
+                else:
                     flag = " [TRÀN]" if updated.overflow else ""
                     src_tag = " [CACHE]" if hit else ""
                     log(
-                        f"Câu #{updated.index}: {updated.tts_duration:.2f}s "
+                        f"Câu #{idx + 1}: {updated.tts_duration:.2f}s "
                         f"(atempo {updated.applied_tempo:.2f}x){flag}{src_tag}"
                     )
 
-        await asyncio.gather(*(_worker(i, s) for i, s in enumerate(ordered)))
-        return [r for r in results if r is not None], cache_hits
+        async def _pass(segs: dict[int, Segment]) -> None:
+            await asyncio.gather(*(_worker(i, s) for i, s in segs.items()))
+
+        await _pass(dict(enumerate(ordered)))
+        for _ in range(TTS_ROUNDS - 1):
+            # Giọng đã bị ngắt thì thử thêm vòng nữa cũng không gọi được
+            again = {i: ordered[i] for i in sorted(errors) if ok_by_voice[ordered[i].voice_name]}
+            if not again:
+                break
+            if log:
+                log(f"Thử lại {len(again)} câu bị lỗi giọng...")
+            await _pass(again)
+
+        if errors:
+            if not any(r.tts_file for r in results):
+                raise RuntimeError(
+                    f"Không tạo được giọng cho câu nào. Kiểm tra mạng rồi thử lại. ({next(iter(errors.values()))})"
+                )
+            if log:
+                names = ", ".join(f"#{i + 1}" for i in sorted(errors))
+                log(f"CẢNH BÁO: {len(errors)}/{total} câu chưa có giọng: {names}. Tạo giọng lại để làm riêng các câu này.")
+        return results, cache_hits
 
     new_segments, total_hits = asyncio.run(_runner())
     _save_tts_meta(tts_dir, next_meta)
@@ -526,7 +621,7 @@ def regenerate_single_segment(
 ) -> Project:
     tts_dir = project_dir / "tts"
     tts_dir.mkdir(parents=True, exist_ok=True)
-    ordered = sorted(project.segments, key=lambda s: s.start)
+    ordered = [_restore_chosen_voice(s) for s in sorted(project.segments, key=lambda s: s.start)]
     target_idx = next((i for i, s in enumerate(ordered) if s.id == seg_id), None)
     if target_idx is None:
         raise ValueError(f"Không tìm thấy câu có id={seg_id}")

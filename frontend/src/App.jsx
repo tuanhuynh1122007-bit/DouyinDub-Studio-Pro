@@ -2,13 +2,14 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { Film, ListMusic, PlaySquare, Sliders } from 'lucide-react'
 import { api } from './api/client'
 import { DEFAULT_PRESETS_BY_LANG, TRANSLATION_STYLE_PRESETS } from './constants/translationStyles'
-import { isDesktopStudioViewport, shouldApplyJobResult } from './utils/projectWorkflow'
+import { describeTtsResult, isDesktopStudioViewport, shouldApplyJobResult } from './utils/projectWorkflow'
 import TopBar from './components/TopBar'
 import ProjectSidebar from './components/ProjectSidebar'
 import VideoCanvas from './components/VideoCanvas'
 import ControlPanel from './components/ControlPanel'
 import SubtitleEditor from './components/SubtitleEditor'
 import SettingsModal from './components/SettingsModal'
+import { useEnter } from './utils/useEnter'
 
 export default function App() {
   const [health, setHealth] = useState(null)
@@ -26,11 +27,13 @@ export default function App() {
       ? isDesktopStudioViewport(window.innerWidth, window.innerHeight, api.isStandalone)
       : true
   )
-  const [sourceLang, setSourceLang] = useState('zh')
+  const [sourceLang, setSourceLang] = useState('auto')
   const [extractMode, setExtractMode] = useState('hybrid_audio_ocr')
   const [selectedBoxId, setSelectedBoxId] = useState('')
   const [jobState, setJobState] = useState(null)
   const [toast, setToast] = useState(null) // { type: 'error'|'ok', text: string }
+  const toastRef = useEnter(toast, { y: 16 })
+  const mobilePaneRef = useEnter(mobileTab)
   const [saving, setSaving] = useState(false)
   const [polishing, setPolishing] = useState(false)
   const [showPronounBar, setShowPronounBar] = useState(false)
@@ -86,7 +89,6 @@ export default function App() {
       if (!project && list.length > 0) {
         const full = await api.getProject(list[0].id)
         setProject(full)
-        if (full.language) setSourceLang(full.language)
         if (full.blur_boxes?.length) setSelectedBoxId(full.blur_boxes[0].id)
       }
     } catch (e) {
@@ -98,6 +100,12 @@ export default function App() {
     refreshMeta()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // project.language chỉ đáng tin sau khi đã tách câu; dự án mới để Tự động
+  useEffect(() => {
+    setSourceLang(project?.segments?.length ? project.language || 'auto' : 'auto')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project?.id])
 
   const refreshProjectList = async () => {
     const list = await api.listProjects()
@@ -111,7 +119,6 @@ export default function App() {
         const full = await api.getProject(id)
         setProject(full)
         setActiveSegmentId(null)
-        if (full.language) setSourceLang(full.language)
         setMediaVersion(Date.now())
         setSelectedBoxId(full.blur_boxes?.[0]?.id || '')
         setMobileTab('player')
@@ -282,7 +289,9 @@ export default function App() {
       async (job) => {
         if (job.result?.project) setProject(job.result.project)
         await refreshProjectList()
-        notify(`Đã dịch xong sang ${langName} tự nhiên!`)
+        const untranslated = job.result?.untranslated
+        if (untranslated) notify(`Còn ${untranslated} câu chưa dịch được (giữ nguyên lời cũ). Bấm dịch lại sau ít phút.`, 'error')
+        else notify(`Đã dịch xong sang ${langName} tự nhiên!`)
       },
       pid
     )
@@ -414,7 +423,8 @@ export default function App() {
         if (job.result?.project) setProject(job.result.project)
         setMediaVersion(Date.now())
         await refreshProjectList()
-        notify('Đã tạo toàn bộ giọng lồng tiếng & file nghe thử!')
+        const tts = describeTtsResult(job.result?.project?.segments)
+        notify(tts.message || 'Đã tạo toàn bộ giọng lồng tiếng & file nghe thử!', tts.ok ? 'ok' : 'error')
       },
       pid
     )
@@ -485,7 +495,8 @@ export default function App() {
       async (job) => {
         if (job.result?.project) setProject(job.result.project)
         await refreshProjectList()
-        notify(`Đã dịch lại câu #${seg.index}.`)
+        if (job.result?.untranslated) notify(`Chưa dịch được câu #${seg.index}. Thử lại sau ít phút.`, 'error')
+        else notify(`Đã dịch lại câu #${seg.index}.`)
       },
       pid
     )
@@ -626,7 +637,7 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-[100dvh] w-screen flex-col overflow-hidden bg-[#060913] text-slate-100">
+    <div className="flex h-[100dvh] w-screen flex-col overflow-hidden bg-app text-slate-100">
       {/* Subtle Ambient Top Radial Glow (Desktop only to save mobile GPU fill-rate) */}
       <div className="pointer-events-none fixed inset-x-0 top-0 z-0 hidden h-56 bg-[radial-gradient(ellipse_65%_50%_at_50%_-15%,rgba(99,102,241,0.22),transparent)] md:block" />
 
@@ -655,6 +666,8 @@ export default function App() {
 
       {toast && (
         <div
+          ref={toastRef}
+          role="status"
           className={`fixed bottom-20 right-4 z-50 max-w-md rounded-2xl border px-4 py-3 text-[13px] font-bold shadow-2xl backdrop-blur-xl lg:bottom-4 ${
             toast.type === 'error'
               ? 'border-rose-500/50 bg-rose-950/90 text-rose-100'
@@ -760,6 +773,7 @@ export default function App() {
             </div>
 
             {mobileTab === 'subtitles' && (
+              <div ref={mobilePaneRef} className="flex min-h-0 flex-1 flex-col">
               <SubtitleEditor
                 project={project}
                 presets={presets}
@@ -785,9 +799,11 @@ export default function App() {
                 onExportSrt={handleExportSrt}
                 onImportSrt={handleImportSrt}
               />
+              </div>
             )}
 
             {mobileTab === 'controls' && (
+              <div ref={mobilePaneRef} className="flex min-h-0 flex-1 flex-col">
               <ControlPanel
                 project={project}
                 presets={presets}
@@ -800,9 +816,11 @@ export default function App() {
                 onTabChange={setControlTab}
                 mobileFullWidth
               />
+              </div>
             )}
 
             {mobileTab === 'projects' && (
+              <div ref={mobilePaneRef} className="flex min-h-0 flex-1 flex-col">
               <ProjectSidebar
                 projects={projects}
                 activeProjectId={project?.id}
@@ -813,11 +831,12 @@ export default function App() {
                 onSelectProject={handleSelectProject}
                 onDeleteProject={handleDeleteProject}
               />
+              </div>
             )}
           </div>
 
           {/* Mobile Bottom Navigation Bar (GPU-light opaque dark surface, hidden in Fullscreen) */}
-          <nav className={playerFullscreen ? 'hidden' : 'pb-safe shrink-0 border-t border-white/10 bg-[#090d1a] px-2 pt-1.5 landscape-compact-nav'}>
+          <nav className={playerFullscreen ? 'hidden' : 'pb-safe shrink-0 border-t border-white/10 bg-bar px-2 pt-1.5 landscape-compact-nav'}>
             <div className="grid grid-cols-4 gap-1 pb-1.5 landscape-compact-nav-grid">
               {[
                 { id: 'player', label: 'Xem & Mờ', icon: PlaySquare },

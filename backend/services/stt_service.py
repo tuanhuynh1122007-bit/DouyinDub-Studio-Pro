@@ -103,6 +103,11 @@ def _load_pcm16_mono_float(wav_path: Path) -> tuple[int, np.ndarray]:
     return sr, audio
 
 
+def _fft_size(n: int) -> int:
+    """Độ dài chẵn lũy thừa 2: FFT trên độ dài có thừa số nguyên tố lớn chậm gấp nhiều lần."""
+    return 1 << max(0, n - 1).bit_length()
+
+
 def _build_vocal_signals(audio: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray]:
     """Tạo 2 tín hiệu dải giọng nói (180Hz-3800Hz có vát biên mềm chống rung ringing):
     1. vocal_clean: giữ nguyên biên độ vật lý để đo chính xác điểm mở miệng / khép miệng (onset/offset).
@@ -111,7 +116,8 @@ def _build_vocal_signals(audio: np.ndarray, sr: int) -> tuple[np.ndarray, np.nda
         empty = np.zeros(0, dtype=np.float32)
         return empty, empty
 
-    freqs = np.fft.rfftfreq(len(audio), 1.0 / sr)
+    n_fft = _fft_size(len(audio))
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
     mask = np.zeros_like(freqs, dtype=np.float32)
     in_band = (freqs >= 180.0) & (freqs <= 3800.0)
     mask[in_band] = 1.0
@@ -121,8 +127,8 @@ def _build_vocal_signals(audio: np.ndarray, sr: int) -> tuple[np.ndarray, np.nda
     mask[low_taper] = 0.5 * (1.0 - np.cos(np.pi * (freqs[low_taper] - 120.0) / 60.0))
     mask[high_taper] = 0.5 * (1.0 + np.cos(np.pi * (freqs[high_taper] - 3800.0) / 600.0))
 
-    spec = np.fft.rfft(audio)
-    vocal_clean = np.fft.irfft(spec * mask, n=len(audio)).astype(np.float32)
+    spec = np.fft.rfft(audio, n_fft)
+    vocal_clean = np.fft.irfft(spec * mask, n=n_fft)[: len(audio)].astype(np.float32)
 
     vocal_boosted = vocal_clean.copy()
     global_rms = float(np.sqrt(np.mean(vocal_clean ** 2)) + 1e-8)
@@ -137,6 +143,37 @@ def _build_vocal_signals(audio: np.ndarray, sr: int) -> tuple[np.ndarray, np.nda
         vocal_boosted[p : p + blk] = np.clip(seg * gain, -0.95, 0.95)
 
     return vocal_clean, vocal_boosted
+
+
+def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Nối các mảnh thoại cách nhau <= 0.30s, giữ mỗi cụm <= 4.6s.
+    Mảnh chồng giờ (2 lượt VAD cắt khác nhau) luôn được gộp, nếu không cùng một câu sẽ bị nghe 2 lần."""
+    merged: list[tuple[float, float]] = []
+    for cs, ce in sorted(intervals):
+        if cs >= ce:
+            continue
+        if merged:
+            ps, pe = merged[-1]
+            if cs < pe or (cs <= pe + 0.30 and ce - ps <= 4.6):
+                merged[-1] = (ps, max(pe, ce))
+                continue
+        merged.append((cs, ce))
+    return merged
+
+
+def detect_text_language(text: str) -> Optional[str]:
+    """Đoán zh/ja/ko/en theo hệ chữ; None nếu chưa đủ căn cứ."""
+    kana = len(re.findall(r"[\u3040-\u30ff]", text))
+    hangul = len(re.findall(r"[\uac00-\ud7af]", text))
+    han = len(re.findall(r"[\u4e00-\u9fff]", text))
+    latin = len(re.findall(r"[A-Za-z]{2,}", text))
+    if latin >= 3 and latin > kana + hangul + han:
+        return "en"
+    if hangul > kana + han:
+        return "ko"
+    if kana and kana >= 0.10 * (kana + han):
+        return "ja"
+    return "zh" if han else None
 
 
 def _detect_speech_islands(
@@ -172,27 +209,13 @@ def _detect_speech_islands(
     )
     voc_ts = get_speech_timestamps(vocal_boosted, opts_voc)
 
-    all_intervals = sorted(
-        [(float(c["start"]) / sr, float(c["end"]) / sr) for c in raw_ts]
-        + [(float(c["start"]) / sr, float(c["end"]) / sr) for c in voc_ts]
-    )
+    all_intervals = [
+        (float(c["start"]) / sr, float(c["end"]) / sr) for c in [*raw_ts, *voc_ts]
+    ]
     if not all_intervals:
         return [(0.0, len(audio) / sr)]
 
-    # Tight merge: chỉ nối các mảnh thoại cách nhau <= 0.30s và giữ mỗi cụm <= 4.6s
-    # để người đọc nhanh / thuyết minh liên tục không bị gộp thành đoạn văn khổng lồ kín màn hình.
-    merged_raw: list[tuple[float, float]] = []
-    for cs, ce in all_intervals:
-        if cs >= ce:
-            continue
-        if (
-            merged_raw
-            and cs <= merged_raw[-1][1] + 0.30
-            and (max(merged_raw[-1][1], ce) - merged_raw[-1][0]) <= 4.6
-        ):
-            merged_raw[-1] = (merged_raw[-1][0], max(merged_raw[-1][1], ce))
-        else:
-            merged_raw.append((cs, ce))
+    merged_raw = _merge_intervals(all_intervals)
 
     # Tự cắt các hơi đọc quá dài (> 4.8s) ngay tại điểm lặng hơi cục bộ (RMS dip giữa +1.8s..+4.4s)
     hop_s = max(1, int(0.010 * sr))
@@ -219,11 +242,12 @@ def _detect_speech_islands(
         merged.append((cur_s, ce))
 
     # Loại bỏ các tiếng trống/nổ ngắn (< 0.32s) không có năng lượng formant giọng người (320Hz-2600Hz)
-    freqs = np.fft.rfftfreq(len(audio), 1.0 / sr)
+    n_fft = _fft_size(len(audio))
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
     formant_sig = np.fft.irfft(
-        np.fft.rfft(audio) * ((freqs >= 320.0) & (freqs <= 2600.0)),
-        n=len(audio),
-    ).astype(np.float32)
+        np.fft.rfft(audio, n_fft) * ((freqs >= 320.0) & (freqs <= 2600.0)),
+        n=n_fft,
+    )[: len(audio)].astype(np.float32)
 
     filtered_merged: list[tuple[float, float]] = []
     for cs, ce in merged:
@@ -516,6 +540,10 @@ def _extract_json_list_fast(raw: str) -> list[dict]:
     raise ValueError("Invalid Gemini STT JSON array")
 
 
+# Hạn mức theo phút tự mở lại sau 60 giây; quá mốc này coi như hết lượt trong ngày -> để Whisper nghe
+GEMINI_QUOTA_PATIENCE_SEC = 75.0
+
+
 def _try_gemini_adts_batch_stt(
     wav_path: Path,
     aac_path: Path,
@@ -523,15 +551,16 @@ def _try_gemini_adts_batch_stt(
     language: str,
     settings: dict,
     progress_cb: Callable[[int, str], None] | None = None,
-) -> tuple[dict[int, str], list[int], str]:
+) -> tuple[dict[int, str], list[int], Optional[str]]:
     """Turbo 1-Hour Cloud Audio STT using O(1) ADTS 16kHz 32kbps frame slicing (36 clips/batch x 4 workers).
-    Returns (transcribed_by_island_idx, missed_island_indices, resolved_lang)."""
+    Returns (transcribed_by_island_idx, missed_island_indices, resolved_lang).
+    Cụm Gemini trả rỗng hoặc bỏ sót nằm trong missed để Whisper nghe lại; resolved_lang là None nếu chưa rõ."""
     api_key = (settings.get("gemini_api_key") or "").strip()
     pref_model = (settings.get("gemini_model") or "gemini-3.5-flash-lite").strip()
     adts_bytes = _encode_adts_aac_16k(wav_path, aac_path)
     frames = _parse_adts_frames(adts_bytes)
     if not frames:
-        return {}, list(range(len(islands))), (language if language not in ("auto", "", None) else "zh")
+        return {}, list(range(len(islands))), (language if language not in ("auto", "", None) else None)
 
     frame_sec = 1024.0 / 16000.0  # 0.064s per ADTS packet
     chain = [pref_model]
@@ -546,7 +575,8 @@ def _try_gemini_adts_batch_stt(
         if mc and mc not in models and mc != "gemini-2.5-flash":
             models.append(mc)
 
-    lang_hint = "detect zh/ja/en/ko" if language in ("auto", "", None) else language
+    # Chỉ gợi ý: ép sai ngôn ngữ khiến Gemini trả rỗng hàng loạt
+    lang_hint = "detect it" if language in ("auto", "", None) else f"probably {language}, but follow the audio"
     prompt_hdr = (
         f"Transcribe EVERY numbered audio clip VERBATIM in its ORIGINAL spoken language ({lang_hint}).\n"
         "- Do NOT translate into another language. Do NOT invent or summarize words.\n"
@@ -556,15 +586,16 @@ def _try_gemini_adts_batch_stt(
         'Return ONLY a valid JSON array: [{"idx": 0, "text": "..."}].'
     )
 
-    batch_size = 36
+    # Chia đều cho 4 luồng: video ngắn thì lô nhỏ, trả về nhanh hơn hẳn một lô 36
+    batch_size = max(10, min(36, -(-len(islands) // 4)))
     indexed_islands = list(enumerate(islands))
     batches = [indexed_islands[i : i + batch_size] for i in range(0, len(indexed_islands), batch_size)]
 
     cooldown_lock = threading.Lock()
     cooldown_until = 0.0
+    quota_since: Optional[float] = None
     done_batches = 0
     transcribed_map: dict[int, str] = {}
-    missed_set: set[int] = set()
 
     def _slice_adts_b64(cs: float, ce: float) -> str:
         pad_s = max(0.0, cs - 0.08)
@@ -576,7 +607,7 @@ def _try_gemini_adts_batch_stt(
         return base64.b64encode(adts_bytes[off0:off1]).decode("ascii")
 
     def _run_chunk(client: httpx.Client, chunk: list[tuple[int, tuple[float, float]]]) -> dict[int, str]:
-        nonlocal cooldown_until
+        nonlocal cooldown_until, quota_since
         parts: list[dict] = [{"text": prompt_hdr}]
         for loc_i, (_, (cs, ce)) in enumerate(chunk):
             parts.append({"text": f"Clip idx={loc_i} ({max(0.2, ce - cs):.1f}s):"})
@@ -590,6 +621,8 @@ def _try_gemini_adts_batch_stt(
             for attempt in range(max_tries):
                 with cooldown_lock:
                     wait_now = cooldown_until - time.monotonic()
+                    if quota_since is not None and time.monotonic() - quota_since > GEMINI_QUOTA_PATIENCE_SEC:
+                        raise RuntimeError("Gemini hết lượt (429)")
                 if wait_now > 0:
                     time.sleep(wait_now)
                 try:
@@ -599,6 +632,8 @@ def _try_gemini_adts_batch_stt(
                     time.sleep(min(10.0, 1.4 * (1.7 ** attempt)))
                     continue
                 if 200 <= resp.status_code < 300:
+                    with cooldown_lock:
+                        quota_since = None
                     cand_parts = (
                         resp.json()
                         .get("candidates", [{}])[0]
@@ -621,6 +656,7 @@ def _try_gemini_adts_batch_stt(
                 delay = min(28.0, (2.6 * (1.85 ** attempt)) if resp.status_code == 429 else (1.3 * (1.7 ** attempt)))
                 if resp.status_code == 429:
                     with cooldown_lock:
+                        quota_since = quota_since or time.monotonic()
                         cooldown_until = max(cooldown_until, time.monotonic() + delay)
                 time.sleep(delay)
         raise last_err or RuntimeError("Gemini STT batch failed")
@@ -641,11 +677,7 @@ def _try_gemini_adts_batch_stt(
                             with cooldown_lock:
                                 transcribed_map.update(res_sub)
                         except Exception:
-                            with cooldown_lock:
-                                missed_set.update(idx_g for idx_g, _ in sub)
-                else:
-                    with cooldown_lock:
-                        missed_set.update(idx_g for idx_g, _ in chunk)
+                            pass
             finally:
                 with cooldown_lock:
                     done_batches += 1
@@ -658,17 +690,25 @@ def _try_gemini_adts_batch_stt(
         with ThreadPoolExecutor(max_workers=workers) as pool:
             list(pool.map(_worker_batch, batches))
 
-    resolved_lang = language if language not in ("auto", "", None) else "zh"
-    if language in ("auto", "", None) and transcribed_map:
-        sample_txt = " ".join(list(transcribed_map.values())[:20])
-        if re.search(r"[\u3040-\u30ff]", sample_txt):
-            resolved_lang = "ja"
-        elif re.search(r"[\uac00-\ud7af]", sample_txt):
-            resolved_lang = "ko"
-        elif not re.search(r"[\u4e00-\u9fff]", sample_txt) and re.search(r"[a-zA-Z]{3,}", sample_txt):
-            resolved_lang = "en"
+    transcribed_map = {i: t for i, t in transcribed_map.items() if t}
+    missed = [i for i in range(len(islands)) if i not in transcribed_map]
+    resolved_lang = detect_text_language(" ".join(transcribed_map.values())) or (
+        language if language not in ("auto", "", None) else None
+    )
+    return transcribed_map, missed, resolved_lang
 
-    return transcribed_map, sorted(missed_set), resolved_lang
+
+def _without_subtitled(
+    pending: list[int], islands: list[tuple[float, float]], ocr_segs: list[Segment]
+) -> list[int]:
+    """Bỏ các cụm mà phụ đề trên hình đã phủ quá nửa: bước ghép lấy chữ từ đó, Whisper nghe lại chỉ tốn giờ."""
+    left = []
+    for i in pending:
+        cs, ce = islands[i]
+        covered = sum(max(0.0, min(ce, o.end) - max(cs, o.start)) for o in ocr_segs)
+        if covered < 0.5 * (ce - cs):
+            left.append(i)
+    return left
 
 
 def transcribe_video(
@@ -677,6 +717,7 @@ def transcribe_video(
     whisper_model: str | None = None,
     log: Callable[[str], None] | None = None,
     progress_cb: Callable[[int, str], None] | None = None,
+    ocr_hint: Callable[[], list[Segment]] | None = None,
 ) -> tuple[list[Segment], str]:
     video_path = project_dir / "source.mp4"
     if not video_path.exists():
@@ -713,7 +754,7 @@ def transcribe_video(
 
     if use_gemini_turbo:
         if log:
-            log(f"Kích hoạt Turbo ADTS AAC 16kHz (36 câu/lô × 4 luồng) cho {len(islands)} cụm thoại...")
+            log(f"Kích hoạt Turbo ADTS AAC 16kHz (tối đa 4 lô song song) cho {len(islands)} cụm thoại...")
         try:
             aac_path = project_dir / "source_16k.aac"
             gemini_map, missed_indices, detected_lang = _try_gemini_adts_batch_stt(
@@ -724,9 +765,12 @@ def transcribe_video(
                 settings=settings,
                 progress_cb=progress_cb,
             )
-            if lang_arg is None:
-                lang_arg = detected_lang
+            if log and lang_arg and detected_lang != lang_arg:
+                log(f"Video nói '{detected_lang}', không phải '{lang_arg}' như đã chọn -> dùng '{detected_lang}'.")
+            lang_arg = detected_lang
             pending_island_indices = missed_indices
+            if log and missed_indices:
+                log(f"Gemini bỏ trống {len(missed_indices)}/{len(islands)} cụm -> nghe lại bằng Whisper.")
             # If Gemini succeeded on >= 94% of islands and remaining few are tiny noise bursts, skip loading Whisper
             if gemini_map and len(pending_island_indices) <= max(2, int(len(islands) * 0.05)):
                 pending_island_indices = [
@@ -738,6 +782,15 @@ def transcribe_video(
                 log(f"Chuyển sang Whisper nội bộ do Gemini STT gián đoạn: {gem_exc}")
             gemini_map = {}
             pending_island_indices = list(range(len(islands)))
+
+    if gemini_map and pending_island_indices and ocr_hint:
+        try:
+            left = _without_subtitled(pending_island_indices, islands, ocr_hint())
+        except Exception:
+            left = pending_island_indices  # OCR lỗi thì nghe lại như cũ
+        if log and len(left) < len(pending_island_indices):
+            log(f"{len(pending_island_indices) - len(left)} cụm đã có phụ đề trên hình -> không cần nghe lại.")
+        pending_island_indices = left
 
     model = None
     if pending_island_indices or lang_arg is None:

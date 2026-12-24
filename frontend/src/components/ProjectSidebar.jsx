@@ -25,7 +25,7 @@ function ProjectSidebar({
         <button
           type="button"
           onClick={onToggleCollapse}
-          className="rounded-xl p-2 text-slate-400 transition hover:bg-white/10 hover:text-white"
+          className="rounded-xl p-2 text-slate-400 transition hover:bg-white/10 hover:text-slate-50"
           title="Mở danh sách dự án"
         >
           <ChevronRight className="h-4 w-4" />
@@ -61,7 +61,7 @@ function ProjectSidebar({
           <button
             type="button"
             onClick={onToggleCollapse}
-            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-white/10 hover:text-white"
+            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-white/10 hover:text-slate-50"
             title="Thu gọn danh sách dự án"
           >
             <ChevronLeft className="h-4 w-4" />

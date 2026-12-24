@@ -69,7 +69,7 @@ const desktopApi = {
     return request('/projects/upload', { method: 'POST', body: fd })
   },
 
-  transcribe: (id, language = 'zh', whisperModel = null, mode = 'auto_ocr') =>
+  transcribe: (id, language = 'auto', whisperModel = null, mode = 'auto_ocr') =>
     request(`/projects/${id}/transcribe`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

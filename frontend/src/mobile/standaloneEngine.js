@@ -25,6 +25,7 @@ import {
   tightenForBudgetMobile,
   computeSegmentBudget,
   splitLongSourceSegmentsMobile,
+  detectTextLanguage,
   transcribeIslandsMobile,
   translateSegmentsMobile,
 } from './mobileTranslator'
@@ -510,8 +511,8 @@ async function synthesizeTrimmedPcmMobile({ text, voiceName, pitchHz, ratePct, t
       const req = buildEdgeTtsRequest({
         text: clean,
         voiceName,
-        pitchHz: attempt === 2 ? 0 : pitchHz,
-        ratePct: attempt === 2 ? 0 : ratePct,
+        pitchHz,
+        ratePct,
       })
       const res = await NativeStudio.edgeTtsSynthesize({
         ...req,
@@ -975,7 +976,7 @@ export const standaloneApi = {
     return saveProjectMobile(project)
   },
 
-  async transcribe(id, language = 'zh', _whisperModel = null, mode = 'hybrid_audio_ocr') {
+  async transcribe(id, language = 'auto', _whisperModel = null, mode = 'hybrid_audio_ocr') {
     const proj = await standaloneApi.getProject(id)
     const effMode = mode || 'hybrid_audio_ocr'
     const stepInit =
@@ -1141,7 +1142,8 @@ export const standaloneApi = {
         }
 
         const fresh = await standaloneApi.getProject(id)
-        fresh.language = language === 'auto' ? 'zh' : language
+        const spoken = detectTextLanguage(finalAnalyzed.map((s) => s.source_text || '').join(' '))
+        fresh.language = spoken || (language === 'auto' ? 'zh' : language)
         fresh.segments = finalAnalyzed
         fresh.dub_preview_file = null
         if (fresh._native_paths) {
@@ -1170,7 +1172,9 @@ export const standaloneApi = {
       if (translationConfig) fresh.translation_config = translationConfig
       fresh.target_language = tgt
 
+      const failed = []
       const updatedSegs = await translateSegmentsMobile({
+        failed,
         segments: fresh.segments,
         segmentIds,
         contextNote: contextNote || cfg.context_note || fresh.title,
@@ -1201,7 +1205,7 @@ export const standaloneApi = {
       })
 
       const saved = await saveProjectMobile(fresh)
-      return { project: saved }
+      return { project: saved, untranslated: failed.length }
     })
     return { job_id: job.id }
   },
@@ -1308,15 +1312,37 @@ export const standaloneApi = {
       const segPaths = { ...(fresh._native_paths?.segs || {}) }
       const results = new Array(ordered.length)
       let done = 0
+      let lastErr = null
       const concurrency = 5
 
-      async function worker(startIdx) {
-        for (let i = startIdx; i < ordered.length; i += concurrency) {
-          const seg = ordered[i]
-          const nxt = i + 1 < ordered.length ? ordered[i + 1] : null
+      // Một câu lỗi không được làm hỏng cả lượt: để trống câu đó, thử lại ở lượt 2
+      async function makeLine(i) {
+        const seg = ordered[i]
+        const nxt = i + 1 < ordered.length ? ordered[i + 1] : null
+        try {
           const out = await generateSegmentTtsMobile(fresh, seg, nxt, segPaths[seg.id] || '')
           results[i] = { ...out.segment, index: i + 1 }
           if (out.absPath) segPaths[seg.id] = out.absPath
+          return true
+        } catch (err) {
+          lastErr = err
+          results[i] = {
+            ...seg,
+            index: i + 1,
+            tts_file: null,
+            tts_duration: 0,
+            applied_tempo: 1.0,
+            overflow: false,
+            _tts_sig: '',
+          }
+          return false
+        }
+      }
+
+      const failed = []
+      async function worker(startIdx) {
+        for (let i = startIdx; i < ordered.length; i += concurrency) {
+          if (!(await makeLine(i))) failed.push(i)
           done++
           prog(
             Math.round(8 + (done / Math.max(1, ordered.length)) * 78),
@@ -1328,6 +1354,10 @@ export const standaloneApi = {
       await Promise.all(
         Array.from({ length: Math.min(concurrency, ordered.length) }, (_, k) => worker(k))
       )
+      if (failed.length < ordered.length) {
+        for (const i of failed) await makeLine(i)
+      }
+      if (lastErr && !results.some((s) => s.tts_file)) throw lastErr
 
       fresh.segments = results
       fresh._native_paths = { ...(fresh._native_paths || {}), segs: segPaths }

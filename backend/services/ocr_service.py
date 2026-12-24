@@ -4,8 +4,11 @@ import difflib
 import os
 import re
 import subprocess
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from queue import Empty, Queue
 from typing import Callable, Optional
 
 import cv2
@@ -15,6 +18,7 @@ from config import get_subprocess_env
 from models.schemas import BlurBox, Segment
 
 _OCR_ENGINES: dict[str, object] = {}
+PROBE_MIN, PROBE_MAX = 24, 48  # số khung hình mẫu để tìm vị trí phụ đề
 _JA_OCR_MODEL_DIR = Path(__file__).resolve().parent.parent / "models" / "ocr"
 
 
@@ -25,7 +29,7 @@ def _get_ocr_engine(language: str = "zh"):
 
     from rapidocr_onnxruntime import RapidOCR
 
-    cpu_threads = max(2, min(6, (os.cpu_count() or 4)))
+    cpu_threads = max(2, min(4, (os.cpu_count() or 4)))
     kwargs: dict = {
         "det_use_cls": False,
         "det_limit_type": "max",
@@ -62,6 +66,97 @@ def _determine_subtitle_crop(project_w: int, project_h: int, blur_boxes: list[Bl
     cw = min(cw, project_w - cx)
     ch = min(ch, project_h - cy)
     return cx, cy, cw, ch
+
+
+def _grab_probe_frame(video_path: Path, t_sec: float, w: int, h: int) -> Optional[np.ndarray]:
+    res = subprocess.run(
+        [
+            "ffmpeg", "-v", "quiet", "-ss", f"{t_sec:.2f}", "-i", str(video_path), "-frames:v", "1",
+            "-vf", f"scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=get_subprocess_env(),
+    )  # fmt: skip
+    if len(res.stdout) < w * h * 3:
+        return None
+    return np.frombuffer(res.stdout[: w * h * 3], dtype=np.uint8).reshape((h, w, 3))
+
+
+def _same_text(a: str, b: str) -> bool:
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.6
+
+
+def _pick_caption_band(
+    rows: list[tuple[int, float, float, str]],
+) -> tuple[Optional[tuple[float, float]], int, bool]:
+    """rows: (khung thứ mấy, y trên, y dưới, chữ), y chuẩn hóa 0..1.
+    Phụ đề là chữ ĐỔI nội dung ở cùng độ cao; logo thì đứng yên một nội dung.
+    Trả về (dải y, số nội dung khác nhau ở dải tốt nhất, có phải chữ nhảy từng từ)."""
+
+    def near(a, b):
+        return abs((a[1] + a[2]) - (b[1] + b[2])) / 2 <= 0.04
+
+    moving = [
+        r for r in rows if len({o[0] for o in rows if near(r, o) and _same_text(r[3], o[3])}) < 3
+    ]  # cùng chữ, cùng chỗ ở >= 3 khung = logo
+    best: list = []
+    best_n = 0
+    for seed in moving:
+        group = [r for r in moving if near(seed, r)]
+        distinct: list[str] = []
+        for r in group:
+            if not any(_same_text(r[3], d) for d in distinct):
+                distinct.append(r[3])
+        if (len(distinct), seed[1]) > (best_n, best[0][1] if best else 0.0):
+            best, best_n = [seed, *group], len(distinct)
+    if not best:
+        return None, 0, False
+    line_h = float(np.median([r[2] - r[1] for r in best]))
+    # Chừa chỗ cho phụ đề 2 dòng (dòng thêm nằm phía trên)
+    band = (max(0.0, min(r[1] for r in best) - 1.3 * line_h), min(1.0, max(r[2] for r in best) + 0.7 * line_h))
+    # Chữ nhảy từng từ (kiểu TikTok): lời nghe từ âm thanh tốt hơn hẳn chữ rời
+    sizes = [len(r[3].split()) if re.search(r"[A-Za-zÀ-ỹ]", r[3]) else len(r[3]) for r in best[1:]]
+    return band, best_n, float(np.median(sizes)) <= 1
+
+
+def _locate_caption_band(
+    ocr, video_path: Path, project_w: int, project_h: int, duration: float
+) -> tuple[Optional[tuple[float, float]], int, bool]:
+    k = 640 / max(project_w, project_h, 1)
+    w, h = max(16, int(project_w * k) // 2 * 2), max(16, int(project_h * k) // 2 * 2)
+    count = int(min(PROBE_MAX, max(PROBE_MIN, duration / 6)))
+    times = [duration * (i + 0.5) / count for i in range(count)]
+    # Rải đều cả video ngay từ lô đầu, để dừng được sớm khi đã thấy rõ phụ đề
+    order = [i for start in range(4) for i in range(start, count, 4)]
+    rows: list[tuple[int, float, float, str]] = []
+    grabbed = 0
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for lot in range(0, count, 6):
+            idxs = order[lot : lot + 6]
+            frames = list(pool.map(lambda i: _grab_probe_frame(video_path, times[i], w, h), idxs))
+            for i, frame in zip(idxs, frames):
+                if frame is None:
+                    continue
+                grabbed += 1
+                res, _ = ocr(frame, use_cls=False)
+                for box, txt, conf in res or []:
+                    xs, ys = [p[0] for p in box], [p[1] for p in box]
+                    txt = str(txt).strip()
+                    if (
+                        float(conf) >= 0.6
+                        and txt
+                        and abs((min(xs) + max(xs)) / 2 / w - 0.5) <= 0.15
+                        and max(ys) - min(ys) >= 0.03 * min(w, h)
+                        and max(xs) - min(xs) >= 0.8 * (max(ys) - min(ys))  # bỏ chữ viết dọc
+                    ):
+                        rows.append((i, min(ys) / h, max(ys) / h, txt))
+            found = _pick_caption_band(rows)
+            if found[1] >= 5:
+                return found
+    if grabbed < count // 2:
+        raise RuntimeError("không lấy được khung hình mẫu")
+    return _pick_caption_band(rows)
 
 
 def _compute_glyph_contour(gray_patch: np.ndarray, rgb_patch: Optional[np.ndarray] = None) -> np.ndarray:
@@ -159,6 +254,13 @@ def _is_same_subtitle_patch(
         if dark_ok and bright_ok and (dark_union >= 20 or bright_union >= 20):
             return True
 
+    # Chữ khác nhau cùng cỡ, cùng chỗ vẫn có viền trùng nhau tới 0.9. Đo trên 500 cặp khung: cùng chữ thì
+    # mean_diff <= 48 hoặc phần sáng trùng >= 0.5; khác chữ gần như không bao giờ đạt.
+    if mean_diff > 48.0:
+        prev_bright, cur_bright = prev_gray > 190, cur_gray > 190
+        if int(np.sum(prev_bright & cur_bright)) < 0.5 * max(1, int(np.sum(prev_bright | cur_bright))):
+            return False
+
     # Outlined text over moving background: background pixels change (mean_diff > 16),
     # but the bright-near-dark character glyph strokes stay locked in place!
     if prev_stroke is not None and cur_stroke is not None and prev_stroke.shape == cur_stroke.shape:
@@ -181,7 +283,9 @@ def extract_ocr_subtitles(
     log: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
     fast_hybrid: bool = False,
+    skip_if_no_caption: bool = False,
 ) -> list[Segment]:
+    """skip_if_no_caption: trả [] ngay khi không thấy phụ đề dùng được; chỉ bật khi đã có đường nghe giọng thay thế."""
     if not video_path.exists():
         raise FileNotFoundError("Không tìm thấy video nguồn.")
 
@@ -206,6 +310,27 @@ def extract_ocr_subtitles(
             fps = 4.0
         scale_w = 640
     cx, cy, cw, ch = _determine_subtitle_crop(project_w, project_h, blur_boxes or [])
+    try:
+        band, distinct, word_by_word = _locate_caption_band(ocr, video_path, project_w, project_h, dur_val)
+    except Exception as exc:
+        band, distinct, word_by_word = None, -1, False
+        if log:
+            log(f"Không dò được vị trí phụ đề ({exc}) -> quét vùng mặc định.")
+    if skip_if_no_caption and (distinct == 0 or (word_by_word and distinct >= 3)):
+        if log:
+            why = "chữ trên hình nhảy từng từ" if word_by_word else "không thấy phụ đề trên hình"
+            log(f"Bỏ qua bước đọc chữ: {why}, dùng lời nghe được.")
+        return []
+    band_sure = band is not None and distinct >= 3
+    if band_sure:
+        cy = int(project_h * band[0]) // 2 * 2
+        ch = min(project_h - cy, max(16, int(project_h * (band[1] - band[0])) // 2 * 2))
+    elif band:
+        # Chưa đủ chắc: quét vùng mặc định, nới thêm cho đủ dải vừa thấy
+        bottom = max(cy + ch, int(project_h * band[1]))
+        cy = min(cy, int(project_h * band[0]) // 2 * 2)
+        ch = min(project_h, bottom) - cy
+        ch -= ch % 2
     scale_h = max(32, (int(round(ch * (scale_w / max(1, cw)))) // 2) * 2)
 
     if log:
@@ -216,8 +341,11 @@ def extract_ocr_subtitles(
         "ffmpeg",
         "-v",
         "quiet",
-        "-hwaccel",
-        "auto",
+        # Đo với video 720p: GPU chậm hơn 30% vì phải chép khung về RAM; chỉ dùng cho video lớn
+        *(["-hwaccel", "auto"] if max(project_w, project_h) > 1920 else []),
+        # Bỏ khung không ai tham chiếu: CPU giải mã còn 1/3, mốc giờ lệch không quá vài khung hình
+        "-skip_frame",
+        "noref",
         "-threads",
         "0",
         "-i",
@@ -248,12 +376,31 @@ def extract_ocr_subtitles(
     active_stroke_tpl: Optional[np.ndarray] = None
     active_text = ""
     active_conf = 0.0
+    held = 0  # số khung liên tiếp giữ chữ cũ mà chưa đọc lại
+    skipped: Optional[tuple[float, np.ndarray, np.ndarray]] = None  # khung trống vừa bỏ qua
     prev_empty_stroke: Optional[np.ndarray] = None
     frame_idx = 0
 
+    # Đọc khung ở luồng riêng để ffmpeg giải mã song song với lúc đọc chữ
+    frames: Queue = Queue(maxsize=512)  # khoảng 60-100 MB
+    stop = threading.Event()
+
+    def _read_frames():
+        try:
+            while not stop.is_set():
+                chunk = proc.stdout.read(frame_bytes)
+                frames.put(chunk)
+                if len(chunk) < frame_bytes:
+                    return
+        except Exception:
+            frames.put(b"")
+
+    reader = threading.Thread(target=_read_frames, daemon=True)
+    reader.start()
+
     try:
         while True:
-            buf = proc.stdout.read(frame_bytes)
+            buf = frames.get()
             if len(buf) < frame_bytes:
                 break
             t_sec = frame_idx / fps
@@ -267,17 +414,23 @@ def extract_ocr_subtitles(
             gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
 
             # Kiểm tra nhanh xem BBox chữ hiện tại còn giữ nguyên trên khung hình không (kể cả chữ màu & nền chuyển động)
+            keep_active = False
             if active_text and active_bbox is not None and active_tpl is not None:
                 x1, y1, x2, y2 = active_bbox
                 cur_patch = gray[y1:y2, x1:x2]
                 cur_rgb_patch = img[y1:y2, x1:x2]
                 cur_contour = _compute_glyph_contour(cur_patch, cur_rgb_patch)
                 if _is_same_subtitle_patch(active_tpl, cur_patch, active_stroke_tpl, cur_contour):
-                    raw_events.append((t_sec, active_text, active_conf))
-                    continue
+                    held += 1
+                    # Đọc lại ở khung thứ 2 rồi mỗi 8 khung: chữ đang hiện dần dễ bị đọc cụt
+                    if held % 8 != 1:
+                        raw_events.append((t_sec, active_text, active_conf))
+                        continue
+                    keep_active = True
 
             has_cand, stroke, has_strong_color = _has_text_strokes(gray, scale_w, scale_h, kernel, img)
-            if not has_cand:
+            if not has_cand and not keep_active:
+                skipped = None
                 active_text = ""
                 active_bbox = None
                 active_tpl = None
@@ -289,8 +442,14 @@ def extract_ocr_subtitles(
                 if float(np.mean(stroke ^ prev_empty_stroke)) < 0.015:
                     continue
 
+            # Đang trống thì đọc cách một khung; thấy chữ mới dò ngược khung vừa bỏ
+            if band_sure and not active_text and skipped is None:
+                skipped = (t_sec, gray, img)
+                continue
+
             res, _ = ocr(img, use_cls=False)
-            if (not res) and has_strong_color:
+            # Đã chắc vị trí nghĩa là chữ đọc được không cần tăng tương phản
+            if (not res) and has_strong_color and not band_sure:
                 boosted = _build_color_boost_rgb(img)
                 res, _ = ocr(boosted, use_cls=False)
             lines: list[tuple[float, str]] = []
@@ -333,14 +492,33 @@ def extract_ocr_subtitles(
                 active_tpl = gray[y1:y2, x1:x2].copy()
                 active_stroke_tpl = _compute_glyph_contour(active_tpl, img[y1:y2, x1:x2]).copy()
                 prev_empty_stroke = None
+                if not keep_active:
+                    held = 0
+                if skipped is not None:
+                    old_t, old_gray, old_img = skipped
+                    old_patch = old_gray[y1:y2, x1:x2]
+                    old_contour = _compute_glyph_contour(old_patch, old_img[y1:y2, x1:x2])
+                    if _is_same_subtitle_patch(active_tpl, old_patch, active_stroke_tpl, old_contour):
+                        raw_events.append((old_t, active_text, active_conf))
+                    skipped = None
+                raw_events.append((t_sec, active_text, active_conf))
+            elif keep_active:
                 raw_events.append((t_sec, active_text, active_conf))
             else:
+                skipped = None
                 active_text = ""
                 active_bbox = None
                 active_tpl = None
                 active_stroke_tpl = None
                 prev_empty_stroke = stroke
     finally:
+        stop.set()
+        proc.kill()  # đã đọc hết thì vô hại; lỗi giữa chừng thì không để ffmpeg treo
+        while reader.is_alive():
+            try:
+                frames.get(timeout=0.05)
+            except Empty:
+                pass
         proc.stdout.close()
         proc.wait()
 

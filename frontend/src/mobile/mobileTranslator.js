@@ -139,8 +139,9 @@ export function computeSegmentBudget(seg, nextSeg, targetLanguage = 'vi') {
     const ideal = Math.max(2, Math.round(slotSec * 4.5))
     return { slotSec, gapAfter, ideal, max: Math.max(ideal, Math.max(3, Math.round(rhythmSec * 5.6))), unitKey: 'chars' }
   }
-  const ideal = Math.max(2, Math.round(slotSec * 4.4))
-  return { slotSec, gapAfter, ideal, max: Math.max(ideal, Math.max(3, Math.round(rhythmSec * 5.4))), unitKey: 'words' }
+  // Cùng công thức với backend: giây = 0.21 * âm tiết + 0.30
+  const ideal = Math.max(2, Math.round((slotSec - 0.3) / 0.21))
+  return { slotSec, gapAfter, ideal, max: Math.max(ideal, 3, Math.round((rhythmSec * 1.15 - 0.3) / 0.21)), unitKey: 'words' }
 }
 
 const VI_FLUENCY_RULES = [
@@ -735,6 +736,19 @@ async function getOnDeviceWhisperPipeline(onProgress) {
   return wasmTranscriberPromise
 }
 
+// Bản JS của detect_text_language trong backend/services/stt_service.py
+export function detectTextLanguage(text) {
+  const count = (re) => (text.match(re) || []).length
+  const kana = count(/[\u3040-\u30ff]/g)
+  const hangul = count(/[\uac00-\ud7af]/g)
+  const han = count(/[\u4e00-\u9fff]/g)
+  const latin = count(/[A-Za-z]{2,}/g)
+  if (latin >= 3 && latin > kana + hangul + han) return 'en'
+  if (hangul > kana + han) return 'ko'
+  if (kana && kana >= 0.1 * (kana + han)) return 'ja'
+  return han ? 'zh' : null
+}
+
 export async function transcribeIslandsMobile({
   pcm16k = null,
   readWavBatch = null,
@@ -775,7 +789,7 @@ export async function transcribeIslandsMobile({
     }
 
     const promptHeader =
-      `Transcribe EVERY numbered audio clip VERBATIM in its ORIGINAL spoken language (${language === 'auto' ? 'detect zh/ja/en/ko' : language}).\n` +
+      `Transcribe EVERY numbered audio clip VERBATIM in its ORIGINAL spoken language (${language === 'auto' ? 'detect it' : `probably ${language}, but follow the audio`}).\n` +
       '- Do NOT translate into another language. Do NOT invent or summarize words.\n' +
       '- Keep short spoken interjections accurate (e.g. 啊, 嗯, 好的, 二哥, はい, yeah).\n' +
       '- Clips are consecutive lines from the same speaker/video so keep character names & terms consistent.\n' +
@@ -1076,6 +1090,7 @@ export async function translateSegmentsMobile({
   settings = {},
   nativeHttp,
   onProgress,
+  failed = [], // nhận id các câu không dịch được; các câu đó giữ nguyên lời cũ
 }) {
   if (!segments?.length) return segments
   const tgt = (targetLanguage || 'vi').toLowerCase()
@@ -1268,6 +1283,7 @@ export async function translateSegmentsMobile({
     ).catch(() => ({}))
     Object.assign(translatedMap, rescue)
   }
+  failed.push(...targets.filter((s) => !String(translatedMap[s.id] || '').trim()).map((s) => s.id))
 
   const mappedSegments = segments.map((seg, idx) => {
     const isTarget = !targetSet || targetSet.has(seg.id)

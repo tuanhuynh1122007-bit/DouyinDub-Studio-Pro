@@ -267,3 +267,42 @@ test('isDesktopStudioViewport keeps phones in mobile tree across portrait/landsc
     'App.jsx must not trap fullscreen VideoCanvas inside a z-10 stacking context below TopBar'
   )
 })
+
+test('detectTextLanguage matches the backend rules', async () => {
+  const { detectTextLanguage } = await import('../src/mobile/mobileTranslator.js')
+  assert.equal(detectTextLanguage('In this town, everyone has a guardian angel.'), 'en')
+  assert.equal(detectTextLanguage('他说 OK 然后走了'), 'zh')
+  assert.equal(detectTextLanguage('お前、何者だ？'), 'ja')
+  assert.equal(detectTextLanguage('안녕하세요 여러분'), 'ko')
+  assert.equal(detectTextLanguage('OK'), null)
+})
+
+test('describeTtsResult names lines without a voice', async () => {
+  const { describeTtsResult } = await import('../src/utils/projectWorkflow.js')
+  const ok = { index: 1, vi_text: 'Chào', tts_file: 'tts/a.mp3', voice_name: 'vi-VN-HoaiMyNeural' }
+  assert.deepEqual(describeTtsResult([ok, { index: 2, vi_text: '...' }]), { ok: true, message: '' })
+  const bad = describeTtsResult([ok, { index: 3, vi_text: 'Đi', tts_file: null }])
+  assert.equal(bad.ok, false)
+  assert.match(bad.message, /1 câu chưa có giọng \(#3\)/)
+})
+
+test('mobile Vietnamese line budget matches the backend formula', async () => {
+  const { computeSegmentBudget } = await import('../src/mobile/mobileTranslator.js')
+  const b = computeSegmentBudget({ start: 0, end: 2.2 }, { start: 2.2, end: 3 }, 'vi')
+  assert.deepEqual([b.ideal, b.max], [9, 11])
+})
+
+test('mobile re-translation reports lines that failed instead of claiming success', async () => {
+  const { translateSegmentsMobile } = await import('../src/mobile/mobileTranslator.js')
+  const failed = []
+  const out = await translateSegmentsMobile({
+    segments: [{ id: 'a', index: 1, start: 0, end: 2, source_text: 'See you again tomorrow', vi_text: 'Mai gặp lại nhé' }],
+    sourceLanguage: 'en',
+    nativeHttp: async () => {
+      throw new Error('HTTP 429')
+    },
+    failed,
+  })
+  assert.deepEqual(failed, ['a'])
+  assert.ok(out[0].vi_text)
+})

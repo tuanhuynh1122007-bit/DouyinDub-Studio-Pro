@@ -16,6 +16,7 @@ import {
   buildManualSubtitlePositionPatch,
   resolveSingleVoiceParams,
 } from '../utils/controlPanelHelpers'
+import { useEnter } from '../utils/useEnter'
 
 function ControlPanel({
   project,
@@ -35,6 +36,7 @@ function ControlPanel({
     setInternalTab(t)
     onTabChange?.(t)
   }
+  const tabBodyRef = useEnter(activeTab)
   const [previewLoadingKey, setPreviewLoadingKey] = useState('')
   const [detecting, setDetecting] = useState(false)
   const previewAudioRef = useRef(null)
@@ -225,7 +227,7 @@ function ControlPanel({
           className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 transition ${
             activeTab === 'audio'
               ? 'bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md shadow-indigo-600/25'
-              : 'text-slate-400 hover:bg-white/5 hover:text-white'
+              : 'text-slate-400 hover:bg-white/5 hover:text-slate-50'
           }`}
         >
           <Sliders className="h-3.5 w-3.5" />
@@ -237,7 +239,7 @@ function ControlPanel({
           className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 transition ${
             activeTab === 'blur'
               ? 'bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md shadow-indigo-600/25'
-              : 'text-slate-400 hover:bg-white/5 hover:text-white'
+              : 'text-slate-400 hover:bg-white/5 hover:text-slate-50'
           }`}
         >
           <Square className="h-3.5 w-3.5" />
@@ -249,7 +251,7 @@ function ControlPanel({
           className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 transition ${
             activeTab === 'sub'
               ? 'bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md shadow-indigo-600/25'
-              : 'text-slate-400 hover:bg-white/5 hover:text-white'
+              : 'text-slate-400 hover:bg-white/5 hover:text-slate-50'
           }`}
         >
           <Type className="h-3.5 w-3.5" />
@@ -257,7 +259,7 @@ function ControlPanel({
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5 text-[13px]">
+      <div ref={tabBodyRef} className="flex-1 overflow-y-auto p-3.5 space-y-3.5 text-[13px]">
         {/* TAB 1: AUDIO & VOICE */}
         {activeTab === 'audio' && (
           <>
@@ -389,7 +391,7 @@ function ControlPanel({
                   className={`rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition ${
                     mix.dub_mode === 'single'
                       ? 'border-indigo-500 bg-indigo-600/20 text-indigo-200'
-                      : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-white'
+                      : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-50'
                   }`}
                 >
                   Cùng 1 giọng (Full)
@@ -400,7 +402,7 @@ function ControlPanel({
                   className={`rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition ${
                     mix.dub_mode === 'multi_speaker'
                       ? 'border-indigo-500 bg-indigo-600/20 text-indigo-200'
-                      : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-white'
+                      : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-50'
                   }`}
                 >
                   Phân vai Nam / Nữ

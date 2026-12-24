@@ -8,6 +8,12 @@
     />
     <meta name="theme-color" content="#090d1a" />
     <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png" />
+    <script>
+      // Đặt chế độ sáng trước khi vẽ để không bị nháy
+      try {
+        if (localStorage.getItem('theme') === 'light') document.documentElement.classList.add('light')
+      } catch {}
+    </script>
     <title>DouyinDub Studio Pro</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -16,7 +22,7 @@
       rel="stylesheet"
     />
   </head>
-  <body class="bg-[#060913] font-sans text-slate-100 antialiased selection:bg-indigo-500/40">
+  <body class="bg-app font-sans text-slate-100 antialiased selection:bg-indigo-500/40">
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
   </body>
