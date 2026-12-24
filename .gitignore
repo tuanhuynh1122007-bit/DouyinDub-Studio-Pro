@@ -8,10 +8,20 @@ backend/.venv/
 *.egg-info/
 .pytest_cache/
 
-# Node / Frontend
+# Node / Frontend / Android Build
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+frontend/android/.gradle/
+frontend/android/build/
+frontend/android/app/build/
+frontend/android/capacitor-cordova-android-plugins/
+frontend/android/local.properties
+frontend/src/mobile/localSecrets.generated.js
+frontend/android/keystore.properties
+*.keystore
+*.jks
+release/*.apk
 npm-debug.log*
 
 # Runtime data, media renders, cookies & API settings

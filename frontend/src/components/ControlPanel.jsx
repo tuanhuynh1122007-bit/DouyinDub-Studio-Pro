@@ -27,6 +27,7 @@ function ControlPanel({
   onOverlaySubtitleOnBlur,
   activeTab: externalTab,
   onTabChange,
+  mobileFullWidth = false,
 }) {
   const [internalTab, setInternalTab] = useState('audio') // 'audio' | 'blur' | 'sub'
   const activeTab = externalTab || internalTab
@@ -50,7 +51,11 @@ function ControlPanel({
 
   if (!project) {
     return (
-      <aside className="flex w-72 xl:w-80 shrink-0 flex-col items-center justify-center rounded-xl border border-slate-800 bg-slate-900/60 p-6 text-center text-xs text-slate-500">
+      <aside
+        className={`studio-glass flex flex-col items-center justify-center rounded-2xl p-6 text-center text-[13px] leading-relaxed text-slate-400 ${
+          mobileFullWidth ? 'w-full flex-1' : 'w-72 xl:w-[336px] shrink-0'
+        }`}
+      >
         Mở hoặc tải lên một video để tinh chỉnh giọng lồng tiếng, vùng che mờ và kiểu phụ đề.
       </aside>
     )
@@ -198,20 +203,29 @@ function ControlPanel({
     })
   }
 
-  const malePresets = presets.filter((p) => p.gender === 'male')
-  const femalePresets = presets.filter((p) => p.gender === 'female')
+  const targetLang = project.target_language || 'vi'
+  const langFilteredPresets = presets.filter((p) => (p.language || 'vi') === targetLang)
+  const displayPresets = langFilteredPresets.length ? langFilteredPresets : presets
+  const malePresets = displayPresets.filter((p) => p.gender === 'male')
+  const femalePresets = displayPresets.filter((p) => p.gender === 'female')
 
   return (
-    <aside className="flex w-72 xl:w-80 shrink-0 flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900/75">
+    <aside
+      className={`studio-glass flex flex-col overflow-hidden rounded-2xl ${
+        mobileFullWidth ? 'h-full w-full flex-1' : 'w-72 xl:w-[336px] shrink-0'
+      }`}
+    >
       <audio ref={previewAudioRef} className="hidden" />
 
       {/* Tabs */}
-      <div className="grid grid-cols-3 border-b border-slate-800 bg-slate-950/60 p-1 text-[11px] font-semibold">
+      <div className="grid grid-cols-3 gap-1 border-b border-white/10 bg-slate-950/70 p-1.5 text-xs font-bold">
         <button
           type="button"
           onClick={() => setActiveTab('audio')}
-          className={`flex items-center justify-center gap-1 rounded-lg py-2 transition ${
-            activeTab === 'audio' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+          className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 transition ${
+            activeTab === 'audio'
+              ? 'bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md shadow-indigo-600/25'
+              : 'text-slate-400 hover:bg-white/5 hover:text-white'
           }`}
         >
           <Sliders className="h-3.5 w-3.5" />
@@ -220,8 +234,10 @@ function ControlPanel({
         <button
           type="button"
           onClick={() => setActiveTab('blur')}
-          className={`flex items-center justify-center gap-1 rounded-lg py-2 transition ${
-            activeTab === 'blur' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+          className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 transition ${
+            activeTab === 'blur'
+              ? 'bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md shadow-indigo-600/25'
+              : 'text-slate-400 hover:bg-white/5 hover:text-white'
           }`}
         >
           <Square className="h-3.5 w-3.5" />
@@ -230,8 +246,10 @@ function ControlPanel({
         <button
           type="button"
           onClick={() => setActiveTab('sub')}
-          className={`flex items-center justify-center gap-1 rounded-lg py-2 transition ${
-            activeTab === 'sub' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+          className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 transition ${
+            activeTab === 'sub'
+              ? 'bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md shadow-indigo-600/25'
+              : 'text-slate-400 hover:bg-white/5 hover:text-white'
           }`}
         >
           <Type className="h-3.5 w-3.5" />
@@ -239,7 +257,7 @@ function ControlPanel({
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-3 space-y-3.5 text-xs">
+      <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5 text-[13px]">
         {/* TAB 1: AUDIO & VOICE */}
         {activeTab === 'audio' && (
           <>
@@ -401,7 +419,7 @@ function ControlPanel({
                         onChange={(e) => applySingleVoiceConfig(e.target.value, null, null)}
                         className="h-8 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2 text-xs text-slate-100"
                       >
-                        {presets.map((p) => (
+                        {displayPresets.map((p) => (
                           <option key={p.id} value={p.id}>
                             {p.label}
                           </option>

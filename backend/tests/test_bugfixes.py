@@ -442,12 +442,12 @@ def test_ocr_has_text_strokes_detects_colored_text_without_black_outline():
     gray = np.full((120, 512), 120, dtype=np.uint8)
     cv2.putText(gray, "HELLO SUBTITLE", (60, 75), cv2.FONT_HERSHEY_SIMPLEX, 1.4, 220, 3)
     kernel = np.ones((7, 7), np.uint8)
-    has_cand, _ = ocr_service._has_text_strokes(gray, 512, 120, kernel)
+    has_cand, _, _ = ocr_service._has_text_strokes(gray, 512, 120, kernel)
     assert has_cand is True
 
     # Flat blank frame should still return False
     blank = np.full((120, 512), 120, dtype=np.uint8)
-    has_blank, _ = ocr_service._has_text_strokes(blank, 512, 120, kernel)
+    has_blank, _, _ = ocr_service._has_text_strokes(blank, 512, 120, kernel)
     assert has_blank is False
 
 

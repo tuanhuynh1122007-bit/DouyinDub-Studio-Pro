@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { Film, ListMusic, PlaySquare, Sliders } from 'lucide-react'
 import { api } from './api/client'
-import { TRANSLATION_STYLE_PRESETS } from './constants/translationStyles'
-import { shouldApplyJobResult } from './utils/projectWorkflow'
+import { DEFAULT_PRESETS_BY_LANG, TRANSLATION_STYLE_PRESETS } from './constants/translationStyles'
+import { isDesktopStudioViewport, shouldApplyJobResult } from './utils/projectWorkflow'
 import TopBar from './components/TopBar'
 import ProjectSidebar from './components/ProjectSidebar'
 import VideoCanvas from './components/VideoCanvas'
@@ -16,10 +17,17 @@ export default function App() {
   const [project, setProject] = useState(null)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [canvasExpanded, setCanvasExpanded] = useState(false)
+  const [playerFullscreen, setPlayerFullscreen] = useState(false)
   const [controlTab, setControlTab] = useState('audio')
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [mobileTab, setMobileTab] = useState('player') // 'player' | 'subtitles' | 'controls' | 'projects'
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined'
+      ? isDesktopStudioViewport(window.innerWidth, window.innerHeight, api.isStandalone)
+      : true
+  )
   const [sourceLang, setSourceLang] = useState('zh')
-  const [extractMode, setExtractMode] = useState('auto_ocr')
+  const [extractMode, setExtractMode] = useState('hybrid_audio_ocr')
   const [selectedBoxId, setSelectedBoxId] = useState('')
   const [jobState, setJobState] = useState(null)
   const [toast, setToast] = useState(null) // { type: 'error'|'ok', text: string }
@@ -39,6 +47,24 @@ export default function App() {
   useEffect(() => {
     activeProjectIdRef.current = project?.id || null
   }, [project?.id])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    const updateLayoutMode = () => {
+      // Never swap desktop/mobile branches while player is in fullscreen (prevents unmounting <video>)
+      setIsDesktop((prev) => {
+        if (playerFullscreen) return prev
+        return isDesktopStudioViewport(window.innerWidth, window.innerHeight, api.isStandalone)
+      })
+    }
+    updateLayoutMode()
+    window.addEventListener('resize', updateLayoutMode)
+    window.addEventListener('orientationchange', updateLayoutMode)
+    return () => {
+      window.removeEventListener('resize', updateLayoutMode)
+      window.removeEventListener('orientationchange', updateLayoutMode)
+    }
+  }, [playerFullscreen])
 
   const notify = useCallback((text, type = 'ok') => {
     setToast({ text, type })
@@ -88,6 +114,7 @@ export default function App() {
         if (full.language) setSourceLang(full.language)
         setMediaVersion(Date.now())
         setSelectedBoxId(full.blur_boxes?.[0]?.id || '')
+        setMobileTab('player')
       } catch (e) {
         notify(e.message, 'error')
       }
@@ -182,14 +209,33 @@ export default function App() {
   }
 
   const handleUploadFile = async (file) => {
-    setJobState({ status: 'running', progress: 40, step: 'Đang tải video lên máy chủ...' })
     try {
-      const created = await api.uploadVideo(file)
+      if (!file && api.isStandalone) {
+        const created = await api.pickAndUploadVideoNative((pct, stepMsg) => {
+          setJobState({ status: 'running', progress: pct, step: stepMsg })
+        })
+        if (!created) return
+        setProject(created)
+        setMediaVersion(Date.now())
+        setSelectedBoxId(created.blur_boxes?.[0]?.id || '')
+        await refreshProjectList()
+        notify('Đã nhập video gốc siêu tốc thành công!')
+        return
+      }
+      if (!file) return
+      setJobState({
+        status: 'running',
+        progress: 8,
+        step: api.isStandalone ? 'Đang nạp video từ Bộ sưu tập...' : 'Đang tải video lên...',
+      })
+      const created = await api.uploadVideo(file, (pct, stepMsg) => {
+        setJobState({ status: 'running', progress: pct, step: stepMsg })
+      })
       setProject(created)
       setMediaVersion(Date.now())
       setSelectedBoxId(created.blur_boxes?.[0]?.id || '')
       await refreshProjectList()
-      notify('Đã nhập video từ máy.')
+      notify('Đã nhập video thành công!')
     } catch (e) {
       notify(e.message, 'error')
     } finally {
@@ -216,21 +262,78 @@ export default function App() {
   const handleTranslate = async () => {
     if (!project) return
     const pid = project.id
+    const tgtLang = project.target_language || 'vi'
+    const langName =
+      tgtLang === 'zh'
+        ? 'tiếng Trung'
+        : tgtLang === 'ja'
+        ? 'tiếng Nhật'
+        : tgtLang === 'en'
+        ? 'tiếng Anh'
+        : 'tiếng Việt'
     await persistProject(project, true)
     await runJobAndPoll(
       () =>
         api.translate(pid, {
           contextNote: project.translation_config?.context_note || '',
           translationConfig: project.translation_config || null,
+          targetLanguage: tgtLang,
         }),
       async (job) => {
         if (job.result?.project) setProject(job.result.project)
         await refreshProjectList()
-        notify('Đã dịch xong tiếng Việt tự nhiên & đúng xưng hô!')
+        notify(`Đã dịch xong sang ${langName} tự nhiên!`)
       },
       pid
     )
   }
+
+  const handleChangeTargetLanguage = useCallback(
+    (lang) => {
+      const defaults = DEFAULT_PRESETS_BY_LANG[lang] || DEFAULT_PRESETS_BY_LANG.vi
+      const malePreset = presets.find((p) => p.id === defaults.male)
+      const femalePreset = presets.find((p) => p.id === defaults.female)
+      if (lang !== 'vi') {
+        setShowPronounBar(false)
+      }
+      setProject((prev) => {
+        if (!prev) return prev
+        const mix = prev.audio_mix || {}
+        const singleGender =
+          presets.find((p) => p.id === mix.single_preset)?.gender === 'female' ? 'female' : 'male'
+        const nextSinglePreset = singleGender === 'female' ? femalePreset : malePreset
+        const nextSegs = (prev.segments || []).map((s) => {
+          const targetP = s.gender === 'male' ? malePreset : femalePreset
+          if (!targetP) return s
+          return {
+            ...s,
+            voice_preset: targetP.id,
+            voice_name: targetP.voice_name,
+            pitch_hz: targetP.pitch_hz,
+            rate_pct: targetP.rate_pct,
+          }
+        })
+        return {
+          ...prev,
+          target_language: lang,
+          audio_mix: {
+            ...mix,
+            default_male_preset: defaults.male,
+            default_female_preset: defaults.female,
+            ...(mix.dub_mode === 'single' && nextSinglePreset
+              ? {
+                  single_preset: nextSinglePreset.id,
+                  single_pitch_hz: nextSinglePreset.pitch_hz,
+                  single_rate_pct: nextSinglePreset.rate_pct,
+                }
+              : {}),
+          },
+          segments: nextSegs,
+        }
+      })
+    },
+    [presets]
+  )
 
   const handleSelectTranslationStyle = useCallback((styleId) => {
     if (styleId === 'custom') {
@@ -287,8 +390,12 @@ export default function App() {
         const ep = res.effective_pronouns
         const summary = ep
           ? `${ep.first_person} · ${ep.second_person} · ${ep.third_male} · ${ep.person_noun}`
-          : ''
-        notify(`Đã đổi xưng hô (${summary}) & làm mượt lời thoại!`)
+          : res.effective_style || ''
+        notify(
+          summary
+            ? `Đã làm mượt lời thoại tự nhiên (${summary})!`
+            : 'Đã làm mượt lời thoại tự nhiên!'
+        )
       }
     } catch (e) {
       notify(e.message, 'error')
@@ -373,6 +480,7 @@ export default function App() {
           segmentIds: [seg.id],
           contextNote: seg.note || project.translation_config?.context_note || '',
           translationConfig: project.translation_config || null,
+          targetLanguage: project.target_language || 'vi',
         }),
       async (job) => {
         if (job.result?.project) setProject(job.result.project)
@@ -472,9 +580,19 @@ export default function App() {
     })
   }, [])
 
-  const handlePlaySegment = useCallback((startSec) => {
-    playerApiRef.current?.seekAndPlay(startSec)
-  }, [])
+  const handlePlaySegment = useCallback(
+    (startSec) => {
+      if (!isDesktop) {
+        setMobileTab('player')
+        requestAnimationFrame(() => {
+          playerApiRef.current?.seekAndPlay(startSec)
+        })
+        return
+      }
+      playerApiRef.current?.seekAndPlay(startSec)
+    },
+    [isDesktop]
+  )
 
   const handleExportSrt = async () => {
     if (!project) return
@@ -508,108 +626,231 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-950 text-slate-100">
-      <TopBar
-        project={project}
-        health={health}
-        jobState={jobState}
-        mediaVersion={mediaVersion}
-        sourceLang={sourceLang}
-        setSourceLang={setSourceLang}
-        extractMode={extractMode}
-        setExtractMode={setExtractMode}
-        onImportUrl={handleImportUrl}
-        onUploadFile={handleUploadFile}
-        onTranscribe={handleTranscribe}
-        onTranslate={handleTranslate}
-        onChangeTranslationStyle={handleSelectTranslationStyle}
-        onGenerateTts={handleGenerateTts}
-        onRender={handleRender}
-        onOpenFolder={() => project && api.openProjectFolder(project.id)}
-        onOpenSettings={() => setSettingsOpen(true)}
-      />
+    <div className="flex h-[100dvh] w-screen flex-col overflow-hidden bg-[#060913] text-slate-100">
+      {/* Subtle Ambient Top Radial Glow (Desktop only to save mobile GPU fill-rate) */}
+      <div className="pointer-events-none fixed inset-x-0 top-0 z-0 hidden h-56 bg-[radial-gradient(ellipse_65%_50%_at_50%_-15%,rgba(99,102,241,0.22),transparent)] md:block" />
+
+      <div className={playerFullscreen ? 'hidden' : 'contents'}>
+        <TopBar
+          project={project}
+          health={health}
+          jobState={jobState}
+          mediaVersion={mediaVersion}
+          sourceLang={sourceLang}
+          setSourceLang={setSourceLang}
+          extractMode={extractMode}
+          setExtractMode={setExtractMode}
+          onImportUrl={handleImportUrl}
+          onUploadFile={handleUploadFile}
+          onTranscribe={handleTranscribe}
+          onTranslate={handleTranslate}
+          onChangeTargetLanguage={handleChangeTargetLanguage}
+          onChangeTranslationStyle={handleSelectTranslationStyle}
+          onGenerateTts={handleGenerateTts}
+          onRender={handleRender}
+          onOpenFolder={() => project && api.openProjectFolder(project.id)}
+          onOpenSettings={() => setSettingsOpen(true)}
+        />
+      </div>
 
       {toast && (
         <div
-          className={`fixed bottom-4 right-4 z-50 max-w-md rounded-xl border px-4 py-2.5 text-xs font-semibold shadow-2xl ${
+          className={`fixed bottom-20 right-4 z-50 max-w-md rounded-2xl border px-4 py-3 text-[13px] font-bold shadow-2xl backdrop-blur-xl lg:bottom-4 ${
             toast.type === 'error'
-              ? 'border-rose-500/50 bg-rose-950/95 text-rose-200'
-              : 'border-emerald-500/50 bg-emerald-950/95 text-emerald-200'
+              ? 'border-rose-500/50 bg-rose-950/90 text-rose-100'
+              : 'border-emerald-500/50 bg-emerald-950/90 text-emerald-100'
           }`}
         >
           {toast.text}
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        <ProjectSidebar
-          projects={projects}
-          activeProjectId={project?.id}
-          collapsed={sidebarCollapsed}
-          disabled={isBusy}
-          onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
-          onSelectProject={handleSelectProject}
-          onDeleteProject={handleDeleteProject}
-        />
+      {isDesktop ? (
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          <ProjectSidebar
+            projects={projects}
+            activeProjectId={project?.id}
+            collapsed={sidebarCollapsed}
+            disabled={isBusy}
+            onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+            onSelectProject={handleSelectProject}
+            onDeleteProject={handleDeleteProject}
+          />
 
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          {/* Center Canvas + Right Control Panel */}
-          <div className="flex min-h-0 flex-1 gap-2.5 p-2.5">
-            <VideoCanvas
-              project={project}
-              mediaVersion={mediaVersion}
-              selectedBoxId={selectedBoxId}
-              onSelectBox={setSelectedBoxId}
-              onUpdateBlurBox={handleUpdateBlurBox}
-              onUpdateSubtitleStyle={handleUpdateSubtitleStyle}
-              showSubtitleGuide={controlTab === 'sub'}
-              onUploadFile={handleUploadFile}
-              playerApiRef={playerApiRef}
-              onActiveSegmentChange={setActiveSegmentId}
-              canvasExpanded={canvasExpanded}
-              onToggleCanvasExpand={() => setCanvasExpanded((v) => !v)}
-            />
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            {/* Center Canvas + Right Control Panel */}
+            <div className="flex min-h-0 flex-1 gap-3 p-3">
+              <VideoCanvas
+                project={project}
+                mediaVersion={mediaVersion}
+                selectedBoxId={selectedBoxId}
+                onSelectBox={setSelectedBoxId}
+                onUpdateBlurBox={handleUpdateBlurBox}
+                onUpdateSubtitleStyle={handleUpdateSubtitleStyle}
+                showSubtitleGuide={controlTab === 'sub'}
+                onUploadFile={handleUploadFile}
+                playerApiRef={playerApiRef}
+                onActiveSegmentChange={setActiveSegmentId}
+                canvasExpanded={canvasExpanded}
+                onToggleCanvasExpand={() => setCanvasExpanded((v) => !v)}
+                onFullscreenChange={setPlayerFullscreen}
+              />
 
-            <ControlPanel
+              <ControlPanel
+                project={project}
+                presets={presets}
+                selectedBoxId={selectedBoxId}
+                onSelectBox={setSelectedBoxId}
+                onChangeProject={setProject}
+                onAutoDetectSpeakers={handleAutoDetectSpeakers}
+                onOverlaySubtitleOnBlur={handleOverlaySubtitleOnBlur}
+                activeTab={controlTab}
+                onTabChange={setControlTab}
+              />
+            </div>
+
+            {/* Bottom Subtitle Table */}
+            <SubtitleEditor
               project={project}
               presets={presets}
-              selectedBoxId={selectedBoxId}
-              onSelectBox={setSelectedBoxId}
-              onChangeProject={setProject}
-              onAutoDetectSpeakers={handleAutoDetectSpeakers}
-              onOverlaySubtitleOnBlur={handleOverlaySubtitleOnBlur}
-              activeTab={controlTab}
-              onTabChange={setControlTab}
+              activeSegmentId={activeSegmentId}
+              mediaVersion={mediaVersion}
+              saving={saving}
+              polishing={polishing}
+              showPronounBar={showPronounBar}
+              setShowPronounBar={setShowPronounBar}
+              hiddenCompact={canvasExpanded}
+              onChangeSegments={(nextSegs) =>
+                setProject((prev) => (prev ? { ...prev, segments: nextSegs } : prev))
+              }
+              onSelectTranslationStyle={handleSelectTranslationStyle}
+              onUpdateTranslationConfig={handleUpdateTranslationConfig}
+              onPolishSubtitles={handlePolishSubtitles}
+              onTranslateAll={handleTranslate}
+              onSaveProject={() => persistProject()}
+              onPlaySegment={handlePlaySegment}
+              onRegenerateSegment={handleRegenerateSegment}
+              onTranslateSegment={handleTranslateSegment}
+              onExportSrt={handleExportSrt}
+              onImportSrt={handleImportSrt}
             />
           </div>
-
-          {/* Bottom Subtitle Table */}
-          <SubtitleEditor
-            project={project}
-            presets={presets}
-            activeSegmentId={activeSegmentId}
-            mediaVersion={mediaVersion}
-            saving={saving}
-            polishing={polishing}
-            showPronounBar={showPronounBar}
-            setShowPronounBar={setShowPronounBar}
-            hiddenCompact={canvasExpanded}
-            onChangeSegments={(nextSegs) =>
-              setProject((prev) => (prev ? { ...prev, segments: nextSegs } : prev))
-            }
-            onSelectTranslationStyle={handleSelectTranslationStyle}
-            onUpdateTranslationConfig={handleUpdateTranslationConfig}
-            onPolishSubtitles={handlePolishSubtitles}
-            onTranslateAll={handleTranslate}
-            onSaveProject={() => persistProject()}
-            onPlaySegment={handlePlaySegment}
-            onRegenerateSegment={handleRegenerateSegment}
-            onTranslateSegment={handleTranslateSegment}
-            onExportSrt={handleExportSrt}
-            onImportSrt={handleImportSrt}
-          />
         </div>
-      </div>
+      ) : (
+        /* Mobile & Tablet Tabbed Studio View (< 1024px or Phone Landscape) */
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div className="landscape-compact-pad flex min-h-0 flex-1 flex-col overflow-hidden p-2 sm:p-2.5">
+            {/* Keep VideoCanvas mounted so Web Audio GainNodes & video playback persist across tabs & rotations */}
+            <div className={mobileTab === 'player' || playerFullscreen ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+              <VideoCanvas
+                project={project}
+                mediaVersion={mediaVersion}
+                selectedBoxId={selectedBoxId}
+                onSelectBox={setSelectedBoxId}
+                onUpdateBlurBox={handleUpdateBlurBox}
+                onUpdateSubtitleStyle={handleUpdateSubtitleStyle}
+                showSubtitleGuide={controlTab === 'sub'}
+                onUploadFile={handleUploadFile}
+                playerApiRef={playerApiRef}
+                onActiveSegmentChange={setActiveSegmentId}
+                canvasExpanded={false}
+                onToggleCanvasExpand={() => {}}
+                onFullscreenChange={setPlayerFullscreen}
+              />
+            </div>
+
+            {mobileTab === 'subtitles' && (
+              <SubtitleEditor
+                project={project}
+                presets={presets}
+                activeSegmentId={activeSegmentId}
+                mediaVersion={mediaVersion}
+                saving={saving}
+                polishing={polishing}
+                showPronounBar={showPronounBar}
+                setShowPronounBar={setShowPronounBar}
+                hiddenCompact={false}
+                mobileFullWidth
+                onChangeSegments={(nextSegs) =>
+                  setProject((prev) => (prev ? { ...prev, segments: nextSegs } : prev))
+                }
+                onSelectTranslationStyle={handleSelectTranslationStyle}
+                onUpdateTranslationConfig={handleUpdateTranslationConfig}
+                onPolishSubtitles={handlePolishSubtitles}
+                onTranslateAll={handleTranslate}
+                onSaveProject={() => persistProject()}
+                onPlaySegment={handlePlaySegment}
+                onRegenerateSegment={handleRegenerateSegment}
+                onTranslateSegment={handleTranslateSegment}
+                onExportSrt={handleExportSrt}
+                onImportSrt={handleImportSrt}
+              />
+            )}
+
+            {mobileTab === 'controls' && (
+              <ControlPanel
+                project={project}
+                presets={presets}
+                selectedBoxId={selectedBoxId}
+                onSelectBox={setSelectedBoxId}
+                onChangeProject={setProject}
+                onAutoDetectSpeakers={handleAutoDetectSpeakers}
+                onOverlaySubtitleOnBlur={handleOverlaySubtitleOnBlur}
+                activeTab={controlTab}
+                onTabChange={setControlTab}
+                mobileFullWidth
+              />
+            )}
+
+            {mobileTab === 'projects' && (
+              <ProjectSidebar
+                projects={projects}
+                activeProjectId={project?.id}
+                collapsed={false}
+                disabled={isBusy}
+                mobileFullWidth
+                onToggleCollapse={() => {}}
+                onSelectProject={handleSelectProject}
+                onDeleteProject={handleDeleteProject}
+              />
+            )}
+          </div>
+
+          {/* Mobile Bottom Navigation Bar (GPU-light opaque dark surface, hidden in Fullscreen) */}
+          <nav className={playerFullscreen ? 'hidden' : 'pb-safe shrink-0 border-t border-white/10 bg-[#090d1a] px-2 pt-1.5 landscape-compact-nav'}>
+            <div className="grid grid-cols-4 gap-1 pb-1.5 landscape-compact-nav-grid">
+              {[
+                { id: 'player', label: 'Xem & Mờ', icon: PlaySquare },
+                {
+                  id: 'subtitles',
+                  label: `Phụ đề${project?.segments?.length ? ` (${project.segments.length})` : ''}`,
+                  icon: ListMusic,
+                },
+                { id: 'controls', label: 'Tinh chỉnh', icon: Sliders },
+                { id: 'projects', label: `Dự án (${projects.length})`, icon: Film },
+              ].map((item) => {
+                const Icon = item.icon
+                const active = mobileTab === item.id
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setMobileTab(item.id)}
+                    className={`landscape-compact-nav-btn flex flex-col items-center justify-center gap-1 rounded-xl py-2 text-[11px] font-bold transition ${
+                      active
+                        ? 'bg-indigo-600/25 text-indigo-200 ring-1 ring-indigo-400/40'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Icon className={`h-4 w-4 ${active ? 'text-indigo-300' : 'text-slate-400'}`} />
+                    <span className="truncate max-w-full px-1">{item.label}</span>
+                  </button>
+                )
+              })}
+            </div>
+          </nav>
+        </div>
+      )}
 
       <SettingsModal
         open={settingsOpen}

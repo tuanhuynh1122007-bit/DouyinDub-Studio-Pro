@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import html
 import json
 import re
@@ -11,6 +12,8 @@ from deep_translator import GoogleTranslator
 
 from config import load_settings
 from models.schemas import Segment, TranslationConfig
+from services.ja_en_polisher import polish_ja_en_segments
+from services.stt_service import split_text_screen_safe
 from services.vi_polisher import (
     CJK_COMMON_GLOSSARY,
     CJK_EXACT_UTILITY,
@@ -21,9 +24,268 @@ from services.vi_polisher import (
 )
 
 _SENTENCE_END_CHARS = ("。", "！", "？", ".", "!", "?", "…")
+_PUNCT_STRIP_RE = re.compile(r"[\s。、．，,！？!?…・「」『』（）()【】\[\]—\-~～:：;；\"'`]+")
+
+_VI_TIGHTEN_RULES: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"\bngay bây giờ\b", re.IGNORECASE), "ngay"),
+    (re.compile(r"\bngay lập tức\b", re.IGNORECASE), "lập tức"),
+    (re.compile(r"\bquay trở lại\b", re.IGNORECASE), "quay lại"),
+    (re.compile(r"\bchuyện gì đang xảy ra vậy\b", re.IGNORECASE), "chuyện gì vậy"),
+    (re.compile(r"\bchuyện gì đã xảy ra vậy\b", re.IGNORECASE), "chuyện gì vậy"),
+    (re.compile(r"\bphải làm sao bây giờ\b", re.IGNORECASE), "làm sao đây"),
+    (re.compile(r"\bkhông thể nào tin được\b", re.IGNORECASE), "khó tin thật"),
+    (re.compile(r"\bkhông có cách nào\b", re.IGNORECASE), "hết cách"),
+    (re.compile(r"\bcó chuyện gì vậy\b", re.IGNORECASE), "sao vậy"),
+    (re.compile(r"\bở ngay tại đây\b", re.IGNORECASE), "ngay đây"),
+    (re.compile(r"\bở trong\b", re.IGNORECASE), "trong"),
+    (re.compile(r"\bở trên\b", re.IGNORECASE), "trên"),
+    (re.compile(r"\bở dưới\b", re.IGNORECASE), "dưới"),
+    (re.compile(r"\bbởi vì\b", re.IGNORECASE), "vì"),
+    (re.compile(r"\bcho nên\b", re.IGNORECASE), "nên"),
+    (re.compile(r"\bnhưng mà\b", re.IGNORECASE), "nhưng"),
+    (re.compile(r"\bvậy thì\b", re.IGNORECASE), "vậy"),
+    (re.compile(r"\bthực sự là\b", re.IGNORECASE), "thật sự"),
+    (re.compile(r"\bcó vẻ như là\b", re.IGNORECASE), "xem ra"),
+    (re.compile(r"\bdường như là\b", re.IGNORECASE), "xem ra"),
+    (re.compile(r"\bmột cách nhanh chóng\b", re.IGNORECASE), "thật nhanh"),
+    (re.compile(r"\bmột cách cẩn thận\b", re.IGNORECASE), "cẩn thận"),
+    (re.compile(r"\bđối với\b", re.IGNORECASE), "với"),
+]
+
+_EN_TIGHTEN_RULES: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"\bat this very moment\b", re.IGNORECASE), "right now"),
+    (re.compile(r"\bat this moment\b", re.IGNORECASE), "now"),
+    (re.compile(r"\bright now\b", re.IGNORECASE), "now"),
+    (re.compile(r"\bin order to\b", re.IGNORECASE), "to"),
+    (re.compile(r"\bwhat is going on\b", re.IGNORECASE), "what's happening"),
+    (re.compile(r"\bthere is no way\b", re.IGNORECASE), "no way"),
+    (re.compile(r"\bdo not\b", re.IGNORECASE), "don't"),
+    (re.compile(r"\bcannot\b", re.IGNORECASE), "can't"),
+    (re.compile(r"\bwill not\b", re.IGNORECASE), "won't"),
+    (re.compile(r"\bI am\b"), "I'm"),
+    (re.compile(r"\byou are\b", re.IGNORECASE), "you're"),
+    (re.compile(r"\bwe have to\b", re.IGNORECASE), "we must"),
+]
+
+_JA_TIGHTEN_RULES: list[tuple[str, str]] = [
+    ("のではないでしょうか", "じゃないか"),
+    ("なければなりません", "なきゃ"),
+    ("ことができます", "できる"),
+    ("かもしれません", "かも"),
+    ("てしまいます", "てしまう"),
+    ("どうすればいいんだ", "どうする"),
+    ("いったい何が", "何が"),
+]
 
 
-def _build_llm_system_prompt(eff: EffectivePronouns) -> str:
+def _count_target_units(text: str, target_language: str = "vi") -> int:
+    clean = (text or "").strip()
+    if not clean:
+        return 0
+    tgt = (target_language or "vi").lower()
+    if tgt in ("ja", "zh"):
+        return len(_PUNCT_STRIP_RE.sub("", clean))
+    if tgt == "en":
+        return len([w for w in re.split(r"\s+", re.sub(r"[^\w\s'-]", " ", clean)) if w])
+    return len([w for w in re.split(r"[\s\-]+", re.sub(r"[^\w\s\-]", " ", clean)) if w])
+
+
+def _compute_segment_budget(
+    seg: Segment,
+    next_seg: Optional[Segment],
+    target_language: str = "vi",
+) -> dict:
+    slot_sec = round(max(0.25, seg.end - seg.start), 2)
+    gap_after = (
+        round(max(0.0, (next_seg.start - 0.06) - seg.end), 2)
+        if next_seg is not None
+        else 0.40
+    )
+    rhythm_sec = round(slot_sec + min(0.30, gap_after), 2)
+    tgt = (target_language or "vi").lower()
+    if tgt == "en":
+        ideal = max(1, round(slot_sec * 2.8))
+        max_u = max(ideal, max(2, round(rhythm_sec * 3.5)))
+        unit_key = "words"
+    elif tgt == "ja":
+        ideal = max(3, round(slot_sec * 6.6))
+        max_u = max(ideal, max(5, round(rhythm_sec * 8.2)))
+        unit_key = "chars"
+    elif tgt == "zh":
+        ideal = max(2, round(slot_sec * 4.5))
+        max_u = max(ideal, max(3, round(rhythm_sec * 5.6)))
+        unit_key = "chars"
+    else:
+        ideal = max(2, round(slot_sec * 4.4))
+        max_u = max(ideal, max(3, round(rhythm_sec * 5.4)))
+        unit_key = "words"
+
+    return {
+        "slot_sec": slot_sec,
+        "gap_after": gap_after,
+        "rhythm_sec": rhythm_sec,
+        "ideal": ideal,
+        "max": max_u,
+        "unit_key": unit_key,
+    }
+
+
+def _preserve_leading_case(orig: str, updated: str) -> str:
+    if orig and updated and orig[0].isupper() and updated[0].islower():
+        return updated[0].upper() + updated[1:]
+    return updated
+
+
+def _tighten_text_for_budget(text: str, max_units: int, target_language: str = "vi") -> str:
+    cur = re.sub(r"\s{2,}", " ", (text or "").strip())
+    if not cur or _count_target_units(cur, target_language) <= max_units:
+        return cur
+
+    orig = cur
+    tgt = (target_language or "vi").lower()
+    if tgt == "vi":
+        for pat, rep in _VI_TIGHTEN_RULES:
+            if _count_target_units(cur, tgt) <= max_units:
+                break
+            cur = pat.sub(rep, cur)
+    elif tgt == "en":
+        for pat, rep in _EN_TIGHTEN_RULES:
+            if _count_target_units(cur, tgt) <= max_units:
+                break
+            cur = pat.sub(rep, cur)
+    elif tgt == "ja":
+        for src_p, rep_p in _JA_TIGHTEN_RULES:
+            if _count_target_units(cur, tgt) <= max_units:
+                break
+            cur = cur.replace(src_p, rep_p)
+
+    cur = re.sub(r"\s+([,.;:!?？！。])", r"\1", cur)
+    cur = re.sub(r"\s{2,}", " ", cur).strip()
+    return _preserve_leading_case(orig, cur)
+
+JA_EXACT_UTILITY: dict[str, str] = {
+    "ありがとう": "Cảm ơn",
+    "ありがとうございます": "Cảm ơn rất nhiều",
+    "こんにちは": "Xin chào",
+    "おはよう": "Chào buổi sáng",
+    "こんばんは": "Chào buổi tối",
+    "ごめん": "Xin lỗi",
+    "ごめんなさい": "Xin lỗi nhé",
+    "すみません": "Xin lỗi",
+    "大丈夫": "Không sao đâu",
+    "大丈夫？": "Không sao chứ?",
+    "やめて": "Dừng lại!",
+    "くそっ": "Chết tiệt!",
+    "くそ": "Chết tiệt!",
+    "なるほど": "Ra là vậy",
+    "待って": "Đợi đã!",
+    "行くぞ": "Đi thôi!",
+    "行こう": "Đi nào!",
+    "まさか": "Không thể nào!",
+    "何？": "Cái gì?",
+    "何だ": "Chuyện gì vậy?",
+    "うん": "Ừ",
+    "はい": "Vâng",
+    "いいえ": "Không",
+    "わかった": "Hiểu rồi",
+    "わかりました": "Rõ rồi",
+    "ふざけるな": "Đừng có giỡn mặt!",
+    "やめてくれ": "Dừng lại đi!",
+    "逃げるぞ": "Chạy thôi!",
+    "諦めるな": "Đừng bỏ cuộc!",
+    "気をつけろ": "Coi chừng!",
+    "すごい": "Đỉnh thật!",
+    "まじか": "Thật hả?!",
+    "マジか": "Thật hả?!",
+    "嘘だろ": "Đùa chắc?!",
+    "本当か": "Thật sao?",
+    "任せろ": "Cứ giao cho ta!",
+    "俺に任せろ": "Cứ để ta lo!",
+    "どうした": "Sao vậy?",
+    "どうする": "Giờ sao đây?",
+    "待て": "Khoan đã!",
+    "おい": "Này!",
+    "おいおい": "Này này!",
+    "バカ": "Đồ ngốc!",
+    "馬鹿": "Đồ ngốc!",
+    "ちくしょう": "Chết tiệt!",
+    "しょうがない": "Đành chịu thôi",
+    "仕方ない": "Hết cách rồi",
+    "もちろん": "Đương nhiên rồi",
+    "了解": "Rõ!",
+    "確かに": "Đúng thật",
+    "やっぱり": "Quả nhiên mà",
+    "なるほどね": "Ra là thế",
+    "よかった": "May quá!",
+    "まずい": "Gay rồi!",
+    "やばい": "Tiêu rồi!",
+    "何者だ": "Ngươi là ai?",
+    "お前、何者だ？": "Ngươi là kẻ nào?",
+    "お前何者だ": "Ngươi là kẻ nào?",
+}
+
+
+def _build_llm_system_prompt(
+    eff: EffectivePronouns,
+    target_language: str = "vi",
+    style_id: str = "auto_smooth",
+) -> str:
+    tgt = (target_language or "vi").lower()
+    st = (style_id or "auto_smooth").lower()
+    if tgt == "zh":
+        zh_style_guide = {
+            "xuanhuan": "古风仙侠/武侠口语风格（自然克制，符合江湖/仙侠气质，不生硬堆砌文言）。",
+            "dramatic": "电影/短剧张力十足的中文配音口语（句短有力、情绪鲜明）。",
+            "action_gritty": "硬朗接地气的口语风格（干脆利落、真实自然）。",
+            "modern_natural": "清晰自然、接地气的现代中文口语（像真人配音一样顺畅）。",
+        }.get(st, "根据剧情氛围使用最自然、地道、鲜活的现代中文口语。")
+        return (
+            "你是顶级的短视频与电影中文配音编剧。\n"
+            "必须遵守:\n"
+            f"1. 语言风格: {zh_style_guide}\n"
+            "2. 严格匹配说话时长与节奏: 参考 d(秒)、ideal 与 max(字数)，尽量贴近 ideal 且绝不超过 max（单条最多22字，适合竖屏1-2行字幕），确保配音与角色口型同步。\n"
+            "3. 多行连成一句时，保持上下文语法连贯自然。\n"
+            "4. \"translate\": false 的行仅用于参考语境，不要输出到JSON。\n"
+            "5. 只输出合法JSON数组，不加任何解释: "
+            '[{"id": "...", "vi_text": "..."}]（完整保留每个 "id"）。'
+        )
+    if tgt == "ja":
+        ja_style_guide = {
+            "xuanhuan": "古風・時代劇・ファンタジー調（一人称「我」または「俺」、二人称「お前／貴様」、力強く簡潔な口語）。",
+            "dramatic": "映画・アニメの熱い吹き替え調（一人称「俺」、二人称「お前」、無駄な敬語や教科書表現は排除）。",
+            "action_gritty": "荒っぽいアクション・ヤンキー調（短く鋭い言い切り、「俺／てめえ」など生きた口語）。",
+            "modern_natural": "自然でクリアな現代の話し言葉（過度な「あなたは／私は」を省略し、聞き取りやすい日本語に）。",
+        }.get(st, "映像の雰囲気に合わせて最も自然でリアルな話し言葉の日本語（不自然な「あなたは／〜することができます」等の直訳表現を排除）。")
+        return (
+            "あなたはショート動画・映画の吹き替え専門のトップ日本語翻訳者です。\n"
+            "必須ルール:\n"
+            f"1. 口調・スタイル: {ja_style_guide}\n"
+            "2. 発話タイミング厳守: 各セリフの d(秒)・ideal・max(文字数) に合わせ、文字数を ideal 前後（最大でも max・22文字以内の1〜2行字幕）に収めて口パクとテンポを完全一致させてください。\n"
+            "3. 機械翻訳臭い直訳（「それは〜についてです」「私は〜と思う」「あなたは〜」「〜することができます」の連発）は絶対禁止。\n"
+            "4. 連続する複数行で1つの文になる場合は、文脈を保ったまま自然につながるよう割り振ってください。\n"
+            "5. \"translate\": false の行は文脈把握専用なのでJSON出力に含めないでください。\n"
+            "6. 説明を一切書かず、有効なJSON配列のみ返してください: "
+            '[{"id": "...", "vi_text": "..."}] (各 "id" を完全に維持すること)。'
+        )
+    if tgt == "en":
+        en_style_guide = {
+            "xuanhuan": "Epic, dramatic mythic cinema tone — powerful, clear, timeless lines without modern slang.",
+            "dramatic": "Sharp, emotional movie dubbing tone — punchy spoken rhythm with natural contractions.",
+            "action_gritty": "Raw, direct street-level spoken English — short punchy lines and realistic casual phrasing.",
+            "modern_natural": "Clean, warm, natural everyday spoken English — effortless contractions (I'm, don't, can't, it's).",
+        }.get(st, "Match the video genre with authentic, lifelike spoken English (use natural contractions like I'm, don't, won't, can't, it's).")
+        return (
+            "You are a top-tier film & short-video dubbing scriptwriter translating into natural spoken English.\n"
+            "Mandatory rules:\n"
+            f"1. Tone & style: {en_style_guide}\n"
+            "2. Exact lip-sync & screen-safe length: Match duration d (sec) by targeting 'ideal' words and NEVER exceeding 'max' words (keep every subtitle concise <= 14 words for 1-2 lines on screen).\n"
+            "3. Avoid stiff literal translations ('It is about...', 'do not' instead of 'don't', 'in order to', 'Our top priority is to...').\n"
+            "4. When a single sentence spans consecutive lines, keep the grammar and pacing seamlessly coherent across lines.\n"
+            "5. Lines with \"translate\": false are context-only; DO NOT include them in the output JSON.\n"
+            "6. Return ONLY a valid JSON array with no explanation: "
+            '[{"id": "...", "vi_text": "..."}], preserving every target "id" exactly.'
+        )
+
     pronoun_lines = (
         f"- Ngôi 1 số ít: \"{eff.first_person}\" (số nhiều: \"{eff.first_plural}\")\n"
         f"- Ngôi 2 số ít: \"{eff.second_person}\" (số nhiều: \"{eff.second_plural}\")\n"
@@ -32,15 +294,16 @@ def _build_llm_system_prompt(eff: EffectivePronouns) -> str:
         f"(vd dùng \"{eff.person_noun} đó / {eff.person_noun} nào / những {eff.person_noun}\" khi phù hợp)"
     )
     return (
-        "Bạn là biên dịch viên và biên kịch lồng tiếng phim / video ngắn Douyin chuyên nghiệp sang tiếng Việt.\n"
+        "Bạn là biên dịch viên và đạo diễn lồng tiếng phim / video ngắn Douyin chuyên nghiệp sang tiếng Việt.\n"
         "Yêu cầu BẮT BUỘC:\n"
-        "1. Văn phong tự nhiên như phim thuyết minh / lồng tiếng Việt, khẩu ngữ trôi chảy, súc tích vừa miệng theo duration_sec.\n"
-        "2. TUYỆT ĐỐI tránh dịch máy móc kiểu Anh-Việt hoặc Hán từng chữ (KHÔNG dùng các cụm thô như "
+        "1. Khớp tuyệt đối nhịp miệng & gọn đẹp 1–2 dòng trên màn hình: Mỗi câu có d (giây), ideal (số từ lý tưởng) và max (trần từ tối đa). "
+        "Hãy viết câu thoại khẩu ngữ gọn đắt (mỗi dòng tối đa <= 14 từ để hiển thị vừa vặn 1–2 dòng, KHÔNG viết dài tràn màn hình), số âm tiết bám sát ideal và TUYỆT ĐỐI KHÔNG vượt quá max (câu ngắn < 0.9s chỉ dùng 2–4 từ dứt khoát).\n"
+        "2. Văn phong tự nhiên như diễn viên lồng tiếng thật, TUYỆT ĐỐI tránh dịch máy móc từng chữ (KHÔNG dùng các cụm thô rườm rà như "
         "'Đó là về việc...', 'Tôi không thể chờ đợi', 'không mong đợi điều này', 'một chiếc điện thoại di động', "
         "'một cách nhanh chóng', lặp thừa chữ 'của tôi/của ta' trong cùng một câu).\n"
         "3. Nhất quán xưng hô theo cấu hình sau (trừ khi ghi chú riêng từng dòng 'note' chỉ định khác):\n"
         f"{pronoun_lines}\n"
-        "4. Nếu một câu bị ngắt qua nhiều dòng liên tiếp, phải dịch liền mạch ngữ pháp giữa các dòng mà vẫn khớp từng dòng.\n"
+        "4. Nếu một câu bị ngắt qua nhiều dòng liên tiếp, phải dịch liền mạch ngữ pháp giữa các dòng mà vẫn khớp độ dài từng dòng.\n"
         "5. Các dòng có \"translate\": false chỉ dùng để đọc ngữ cảnh, KHÔNG đưa vào JSON kết quả.\n"
         "6. Chỉ trả về JSON hợp lệ dạng mảng: "
         '[{"id": "...", "vi_text": "..."}], giữ nguyên chính xác từng "id" của các câu cần dịch, không thêm giải thích.'
@@ -86,43 +349,130 @@ def _extract_json_array(raw: str) -> list[dict]:
 def _build_llm_payload_with_neighbors(
     all_segments: list[Segment],
     batch: list[Segment],
+    target_language: str = "vi",
 ) -> list[dict]:
     index_by_id = {s.id: idx for idx, s in enumerate(all_segments)}
     batch_ids = {s.id for s in batch}
     indices = sorted(index_by_id[s.id] for s in batch if s.id in index_by_id)
     if not indices:
-        return [
-            {
-                "id": s.id,
-                "duration_sec": round(s.end - s.start, 2),
-                "text": s.source_text,
-                "translate": True,
-                **({"note": s.note} if s.note.strip() else {}),
-            }
-            for s in batch
-        ]
+        fallback_payload: list[dict] = []
+        for idx_b, s in enumerate(batch):
+            nxt_s = batch[idx_b + 1] if idx_b + 1 < len(batch) else None
+            bgt = _compute_segment_budget(s, nxt_s, target_language)
+            fallback_payload.append(
+                {
+                    "id": s.id,
+                    "d": bgt["slot_sec"],
+                    "ideal": bgt["ideal"],
+                    "max": bgt["max"],
+                    "t": s.source_text,
+                    "translate": True,
+                    **({"note": s.note} if s.note.strip() else {}),
+                }
+            )
+        return fallback_payload
 
     lo = max(0, indices[0] - 2)
     hi = min(len(all_segments) - 1, indices[-1] + 2)
     payload: list[dict] = []
     for i in range(lo, hi + 1):
         s = all_segments[i]
+        nxt_s = all_segments[i + 1] if i + 1 < len(all_segments) else None
         is_target = s.id in batch_ids
         if not is_target and not (s.source_text or "").strip():
             continue
+        bgt = _compute_segment_budget(s, nxt_s, target_language)
         item: dict = {
-            "duration_sec": round(s.end - s.start, 2),
-            "text": s.source_text,
+            "d": bgt["slot_sec"],
+            "t": s.source_text,
             "translate": is_target,
         }
         if is_target:
             item["id"] = s.id
+            item["ideal"] = bgt["ideal"]
+            item["max"] = bgt["max"]
         if s.vi_text.strip() and not is_target:
-            item["existing_vi"] = s.vi_text.strip()
+            item["ctx_vi"] = s.vi_text.strip()
         if s.note.strip():
             item["note"] = s.note.strip()
         payload.append(item)
     return payload
+
+
+_GEMINI_HTTP_CLIENT: Optional[httpx.Client] = None
+
+
+def _get_gemini_http_client() -> httpx.Client:
+    global _GEMINI_HTTP_CLIENT
+    if _GEMINI_HTTP_CLIENT is None or _GEMINI_HTTP_CLIENT.is_closed:
+        _GEMINI_HTTP_CLIENT = httpx.Client(
+            timeout=90.0,
+            limits=httpx.Limits(max_connections=12, max_keepalive_connections=8),
+        )
+    return _GEMINI_HTTP_CLIENT
+
+
+def _call_gemini_generate(api_key: str, preferred_model: str, contents: str, json_mode: bool = True) -> str:
+    pref = (preferred_model or "").strip()
+    candidates: list[str] = []
+    chain = [pref]
+    if "neon" in pref.lower():
+        chain.extend(["gemini-4-helium", "gemini-helium"])
+    elif "helium" in pref.lower() and pref.lower() != "gemini-helium":
+        chain.append("gemini-helium")
+    chain.extend(["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite"])
+    for m in chain:
+        m_clean = (m or "").strip()
+        if m_clean and m_clean not in candidates and m_clean != "gemini-2.5-flash":
+            candidates.append(m_clean)
+
+    http_client = _get_gemini_http_client()
+    last_exc: Optional[Exception] = None
+    for idx, model_id in enumerate(candidates):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={api_key}"
+        gen_cfg: dict = {"temperature": 0.25}
+        if json_mode and "flash" in model_id.lower():
+            gen_cfg["responseMimeType"] = "application/json"
+        req_body = {
+            "contents": [{"role": "user", "parts": [{"text": contents}]}],
+            "generationConfig": gen_cfg,
+        }
+        max_tries = 4 if "flash" in model_id.lower() else 2
+        for attempt in range(max_tries):
+            try:
+                resp = http_client.post(url, json=req_body)
+                if 200 <= resp.status_code < 300:
+                    parts = (
+                        resp.json()
+                        .get("candidates", [{}])[0]
+                        .get("content", {})
+                        .get("parts", [])
+                    )
+                    return "".join(p.get("text", "") for p in parts)
+                if resp.status_code == 404:
+                    last_exc = RuntimeError(f"Gemini 404 on {model_id}")
+                    break
+                if resp.status_code not in (429, 500, 502, 503, 504):
+                    raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:180]}")
+                last_exc = RuntimeError(f"Gemini HTTP {resp.status_code}")
+                if attempt < max_tries - 1:
+                    delay = min(25.0, (2.5 * (1.9 ** attempt)) if resp.status_code == 429 else (1.2 * (1.7 ** attempt)))
+                    time.sleep(delay)
+                elif idx == len(candidates) - 1:
+                    raise last_exc
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc).upper()
+                is_404 = "404" in msg or "NOT_FOUND" in msg
+                if is_404:
+                    break
+                if attempt < max_tries - 1:
+                    time.sleep(min(15.0, 1.4 * (1.7 ** attempt)))
+                elif idx == len(candidates) - 1:
+                    raise
+    if last_exc:
+        raise last_exc
+    return ""
 
 
 def _translate_batch_gemini(
@@ -131,22 +481,22 @@ def _translate_batch_gemini(
     api_key: str,
     model_name: str,
     eff: EffectivePronouns,
+    target_language: str = "vi",
+    style_id: str = "auto_smooth",
 ) -> dict[str, str]:
-    from google import genai
-
-    client = genai.Client(api_key=api_key)
-    payload = _build_llm_payload_with_neighbors(all_segments, batch)
-    sys_prompt = _build_llm_system_prompt(eff)
+    payload = _build_llm_payload_with_neighbors(all_segments, batch, target_language=target_language)
+    sys_prompt = _build_llm_system_prompt(eff, target_language=target_language, style_id=style_id)
     user_prompt = (
         f"Ngữ cảnh bổ sung: {eff.context_note or 'Video ngắn Douyin'}\n"
         f"Danh sách câu (chỉ dịch các mục có translate=true):\n"
         f"{json.dumps(payload, ensure_ascii=False)}"
     )
-    resp = client.models.generate_content(
-        model=model_name or "gemini-2.5-flash",
+    raw_text = _call_gemini_generate(
+        api_key=api_key,
+        preferred_model=model_name or "gemini-3.5-flash-lite",
         contents=f"{sys_prompt}\n\n{user_prompt}",
     )
-    items = _extract_json_array(resp.text or "")
+    items = _extract_json_array(raw_text)
     return {str(it["id"]): str(it["vi_text"]).strip() for it in items if "id" in it and "vi_text" in it}
 
 
@@ -157,9 +507,11 @@ def _translate_batch_openai(
     api_key: str,
     model_name: str,
     eff: EffectivePronouns,
+    target_language: str = "vi",
+    style_id: str = "auto_smooth",
 ) -> dict[str, str]:
-    payload = _build_llm_payload_with_neighbors(all_segments, batch)
-    sys_prompt = _build_llm_system_prompt(eff)
+    payload = _build_llm_payload_with_neighbors(all_segments, batch, target_language=target_language)
+    sys_prompt = _build_llm_system_prompt(eff, target_language=target_language, style_id=style_id)
     endpoint = base_url.rstrip("/") + "/chat/completions"
     body = {
         "model": model_name or "gpt-4o-mini",
@@ -244,10 +596,27 @@ def _unmask_glossary_terms(text: str, tokens: dict[str, str]) -> str:
     return out
 
 
-def _google_gtx_translate_text(text: str, client: httpx.Client, src_lang: str = "auto") -> str:
+def _has_untranslated_source(out_text: str, src_text: str, target_language: str) -> bool:
+    tgt = (target_language or "vi").lower()
+    if tgt in ("ja", "zh"):
+        # Japanese/Chinese outputs naturally contain CJK characters
+        return False
+    if tgt == "en":
+        return _contains_cjk(out_text) and _contains_cjk(src_text)
+    return _contains_cjk(out_text) and _contains_cjk(src_text)
+
+
+def _google_gtx_translate_text(
+    text: str,
+    client: httpx.Client,
+    src_lang: str = "auto",
+    target_language: str = "vi",
+) -> str:
+    tl_map = {"vi": "vi", "zh": "zh-CN", "ja": "ja", "en": "en"}
+    tl = tl_map.get((target_language or "vi").lower(), "vi")
     resp = client.post(
         "https://translate.googleapis.com/translate_a/single",
-        params={"client": "gtx", "sl": src_lang, "tl": "vi", "dt": "t"},
+        params={"client": "gtx", "sl": src_lang, "tl": tl, "dt": "t"},
         data={"q": text},
     )
     resp.raise_for_status()
@@ -262,18 +631,28 @@ def _clean_html_fragment(raw: str) -> str:
     return re.sub(r"\s{2,}", " ", txt).strip()
 
 
-def _should_group_clauses(cur: Segment, nxt: Segment) -> bool:
+def _lookup_exact_utility(clean_src: str, target_language: str) -> Optional[str]:
+    if (target_language or "vi").lower() != "vi":
+        return None
+    if clean_src in CJK_EXACT_UTILITY:
+        return CJK_EXACT_UTILITY[clean_src]
+    if clean_src in JA_EXACT_UTILITY:
+        return JA_EXACT_UTILITY[clean_src]
+    return None
+
+
+def _should_group_clauses(cur: Segment, nxt: Segment, target_language: str = "vi") -> bool:
     cur_t = _normalize_source_line(cur.source_text)
     nxt_t = _normalize_source_line(nxt.source_text)
     if not cur_t or not nxt_t:
         return False
-    if cur_t in CJK_EXACT_UTILITY or nxt_t in CJK_EXACT_UTILITY:
+    if _lookup_exact_utility(cur_t, target_language) or _lookup_exact_utility(nxt_t, target_language):
         return False
     if (nxt.start - cur.end) > 0.85:
         return False
     if cur_t.endswith(_SENTENCE_END_CHARS):
         return False
-    if len(cur_t) > 32:
+    if len(cur_t) > 48:
         return False
     return True
 
@@ -283,19 +662,24 @@ def _translate_single_line_gtx(
     client: httpx.Client,
     src_lang: str,
     eff: EffectivePronouns,
+    target_language: str = "vi",
 ) -> str:
-    if clean_src in CJK_EXACT_UTILITY:
-        return CJK_EXACT_UTILITY[clean_src]
+    exact = _lookup_exact_utility(clean_src, target_language)
+    if exact:
+        return exact
 
     eff_lang = "zh-CN" if (src_lang == "auto" and _contains_hanzi_only(clean_src)) else src_lang
-    masked, tokens = _mask_glossary_terms(clean_src, eff)
+    use_glossary = (target_language or "vi").lower() == "vi"
+    masked, tokens = _mask_glossary_terms(clean_src, eff) if use_glossary else (clean_src, {})
 
-    out = _google_gtx_translate_text(masked, client, eff_lang).strip()
-    out = _unmask_glossary_terms(out, tokens)
+    out = _google_gtx_translate_text(masked, client, eff_lang, target_language=target_language).strip()
+    out = _unmask_glossary_terms(out, tokens) if tokens else out
 
-    # Fallback if token leaked or Hanzi left untranslated
-    if re.search(r"KGL\d+K", out, re.IGNORECASE) or (_contains_cjk(out) and _contains_cjk(clean_src)):
-        out = _google_gtx_translate_text(clean_src, client, eff_lang).strip()
+    # Fallback if token leaked or source CJK left untranslated
+    if (tokens and re.search(r"KGL\d+K", out, re.IGNORECASE)) or _has_untranslated_source(
+        out, clean_src, target_language
+    ):
+        out = _google_gtx_translate_text(clean_src, client, eff_lang, target_language=target_language).strip()
     return out or clean_src
 
 
@@ -304,6 +688,7 @@ def _translate_batch_google_free(
     batch: list[Segment],
     eff: EffectivePronouns,
     source_language: str = "zh",
+    target_language: str = "vi",
 ) -> dict[str, str]:
     """Translate via Google GTX with sentence clause grouping and CJK term preservation."""
     result: dict[str, str] = {}
@@ -311,6 +696,8 @@ def _translate_batch_google_free(
     if not non_empty:
         return result
 
+    tgt_lang = (target_language or "vi").lower()
+    use_glossary = tgt_lang == "vi"
     mapped_lang = _map_google_lang(source_language)
     id_to_full_idx = {s.id: i for i, s in enumerate(all_segments)}
 
@@ -321,25 +708,24 @@ def _translate_batch_google_free(
     if is_small_retranslate:
         for seg in non_empty:
             clean_src = _normalize_source_line(seg.source_text)
-            if clean_src in CJK_EXACT_UTILITY:
-                result[seg.id] = CJK_EXACT_UTILITY[clean_src]
+            exact = _lookup_exact_utility(clean_src, tgt_lang)
+            if exact:
+                result[seg.id] = exact
                 continue
             pos = id_to_full_idx.get(seg.id)
             if pos is not None:
                 chain_indices = [pos]
-                # Pull left neighbors if part of same incomplete sentence
                 cur_pos = pos
                 for _ in range(2):
-                    if cur_pos > 0 and _should_group_clauses(all_segments[cur_pos - 1], all_segments[cur_pos]):
+                    if cur_pos > 0 and _should_group_clauses(all_segments[cur_pos - 1], all_segments[cur_pos], tgt_lang):
                         chain_indices.insert(0, cur_pos - 1)
                         cur_pos -= 1
                     else:
                         break
-                # Pull right neighbors if current line doesn't end a sentence
                 cur_pos = pos
                 for _ in range(2):
                     if cur_pos + 1 < len(all_segments) and _should_group_clauses(
-                        all_segments[cur_pos], all_segments[cur_pos + 1]
+                        all_segments[cur_pos], all_segments[cur_pos + 1], tgt_lang
                     ):
                         chain_indices.append(cur_pos + 1)
                         cur_pos += 1
@@ -349,19 +735,20 @@ def _translate_batch_google_free(
                 for idx in chain_indices:
                     s_obj = all_segments[idx]
                     c_txt = _normalize_source_line(s_obj.source_text)
-                    masked, toks = _mask_glossary_terms(c_txt, eff)
+                    masked, toks = _mask_glossary_terms(c_txt, eff) if use_glossary else (c_txt, {})
                     grp.append((s_obj, s_obj.id == seg.id, masked, toks))
                 groups.append(grp)
             else:
-                masked, toks = _mask_glossary_terms(clean_src, eff)
+                masked, toks = _mask_glossary_terms(clean_src, eff) if use_glossary else (clean_src, {})
                 groups.append([(seg, True, masked, toks)])
     else:
         i = 0
         while i < len(non_empty):
             cur = non_empty[i]
             cur_clean = _normalize_source_line(cur.source_text)
-            if cur_clean in CJK_EXACT_UTILITY:
-                result[cur.id] = CJK_EXACT_UTILITY[cur_clean]
+            exact = _lookup_exact_utility(cur_clean, tgt_lang)
+            if exact:
+                result[cur.id] = exact
                 i += 1
                 continue
 
@@ -369,7 +756,7 @@ def _translate_batch_google_free(
             while (
                 len(chain) < 4
                 and i + 1 < len(non_empty)
-                and _should_group_clauses(non_empty[i], non_empty[i + 1])
+                and _should_group_clauses(non_empty[i], non_empty[i + 1], tgt_lang)
             ):
                 i += 1
                 chain.append(non_empty[i])
@@ -377,7 +764,7 @@ def _translate_batch_google_free(
             grp = []
             for s_obj in chain:
                 c_txt = _normalize_source_line(s_obj.source_text)
-                masked, toks = _mask_glossary_terms(c_txt, eff)
+                masked, toks = _mask_glossary_terms(c_txt, eff) if use_glossary else (c_txt, {})
                 grp.append((s_obj, True, masked, toks))
             groups.append(grp)
             i += 1
@@ -420,7 +807,7 @@ def _translate_batch_google_free(
             extracted: dict[int, str] = {}
             for attempt in range(3):
                 try:
-                    raw_out = _google_gtx_translate_text(joined, client, eff_lang)
+                    raw_out = _google_gtx_translate_text(joined, client, eff_lang, target_language=tgt_lang)
                     matches = re.findall(
                         r'<span[^>]*data-i=["\']?(\d+)["\']?[^>]*>(.*?)</span>',
                         raw_out,
@@ -432,7 +819,7 @@ def _translate_batch_google_free(
                             if k_int in item_lookup and k_int not in extracted:
                                 _, _, toks = item_lookup[k_int]
                                 val = _unmask_glossary_terms(_clean_html_fragment(inner), toks)
-                                if val and not re.search(r"KGL\d+K", val, re.IGNORECASE):
+                                if val and not (toks and re.search(r"KGL\d+K", val, re.IGNORECASE)):
                                     extracted[k_int] = val
                         break
                 except Exception:
@@ -445,13 +832,16 @@ def _translate_batch_google_free(
                     continue
                 val = extracted.get(sid, "").strip()
                 clean_src = _normalize_source_line(s_obj.source_text)
-                if not val or (_contains_cjk(val) and _contains_cjk(clean_src)):
+                if not val or _has_untranslated_source(val, clean_src, tgt_lang):
                     try:
                         time.sleep(0.12)
-                        val = _translate_single_line_gtx(clean_src, client, mapped_lang, eff)
+                        val = _translate_single_line_gtx(
+                            clean_src, client, mapped_lang, eff, target_language=tgt_lang
+                        )
                     except Exception:
                         try:
-                            gt = GoogleTranslator(source=mapped_lang, target="vi")
+                            gt_tgt = "zh-CN" if tgt_lang == "zh" else tgt_lang
+                            gt = GoogleTranslator(source=mapped_lang, target=gt_tgt)
                             val = (gt.translate(clean_src) or "").strip()
                         except Exception as exc:
                             raise RuntimeError(f"Không thể kết nối dịch miễn phí: {exc}") from exc
@@ -460,17 +850,78 @@ def _translate_batch_google_free(
     return result
 
 
+def _condense_overbudget_llm(
+    over_items: list[dict],
+    provider: str,
+    settings: dict,
+    eff: EffectivePronouns,
+    target_language: str = "vi",
+) -> dict[str, str]:
+    """Micro-pass cô đọng riêng các câu dịch còn dài hơn khung phát âm thực tế (chỉ gọi khi vượt ngân sách nhịp)."""
+    if not over_items:
+        return {}
+    tgt = (target_language or "vi").lower()
+    lang_name = {"vi": "Vietnamese", "en": "English", "ja": "Japanese", "zh": "Simplified Chinese"}.get(tgt, "Vietnamese")
+    pronoun_rule = ""
+    if tgt == "vi":
+        pronoun_rule = (
+            f"Giữ nguyên xưng hô: ngôi 1 '{eff.first_person}', ngôi 2 '{eff.second_person}', "
+            f"ngôi 3 '{eff.third_male}/{eff.third_female}'. "
+        )
+
+    prompt = (
+        f"You are a film dubbing timing editor for {lang_name}.\n"
+        "Each item below is slightly too long for the actor's actual speaking slot (duration_sec).\n"
+        "Rewrite 'current_text' so it fits <= max_units (words for VI/EN, characters for JA/ZH) while keeping 100% of the core meaning, natural spoken tone, and emotional punch.\n"
+        f"{pronoun_rule}"
+        "Return ONLY a valid JSON array: [{\"id\": \"...\", \"vi_text\": \"...\"}].\n\n"
+        f"Items:\n{json.dumps(over_items, ensure_ascii=False)}"
+    )
+
+    if provider == "gemini":
+        raw_text = _call_gemini_generate(
+            api_key=(settings.get("gemini_api_key") or "").strip(),
+            preferred_model=settings.get("gemini_model") or "gemini-3.5-flash-lite",
+            contents=prompt,
+        )
+        arr = _extract_json_array(raw_text)
+        return {str(it["id"]): str(it["vi_text"]).strip() for it in arr if "id" in it and "vi_text" in it}
+
+    if provider == "openai":
+        base_url = (settings.get("openai_base_url") or "https://api.openai.com/v1").rstrip("/")
+        api_key = (settings.get("openai_api_key") or "").strip()
+        body = {
+            "model": settings.get("openai_model") or "gpt-4o-mini",
+            "temperature": 0.2,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        with httpx.Client(timeout=45.0) as client:
+            r = client.post(f"{base_url}/chat/completions", json=body, headers=headers)
+            r.raise_for_status()
+            data = r.json()
+        arr = _extract_json_array(data["choices"][0]["message"]["content"])
+        return {str(it["id"]): str(it["vi_text"]).strip() for it in arr if "id" in it and "vi_text" in it}
+
+    return {}
+
+
 def translate_segments(
     segments: list[Segment],
     segment_ids: Optional[list[str]] = None,
     context_note: str = "",
     translation_config: Optional[TranslationConfig] = None,
     source_language: str = "zh",
+    target_language: str = "vi",
     title: str = "",
     log: Optional[Callable[[str], None]] = None,
 ) -> list[Segment]:
     if not segments:
         return segments
+
+    tgt_lang = (target_language or "vi").lower()
+    if tgt_lang not in ("vi", "zh", "ja", "en"):
+        tgt_lang = "vi"
 
     settings = load_settings()
     provider_pref = (settings.get("translation_provider") or "auto").strip()
@@ -499,25 +950,35 @@ def translate_segments(
         return segments
 
     if log:
-        log(
-            f"Đang dịch {len(to_translate)} câu ({use_provider}) · Xưng hô: "
-            f"{eff.first_person} / {eff.second_person} / {eff.third_male} / {eff.person_noun}..."
-        )
+        if tgt_lang == "vi":
+            log(
+                f"Đang dịch {len(to_translate)} câu sang VI ({use_provider}) · Xưng hô: "
+                f"{eff.first_person} / {eff.second_person} / {eff.third_male} / {eff.person_noun}..."
+            )
+        else:
+            log(f"Đang dịch {len(to_translate)} câu sang {tgt_lang.upper()} ({use_provider})...")
 
     translated_map: dict[str, str] = {}
     used_google_fallback = False
-    batch_size = 25
-    for i in range(0, len(to_translate), batch_size):
-        batch = to_translate[i : i + batch_size]
-        batch_num = i // batch_size + 1
+    batch_size = 50 if use_provider in ("gemini", "openai") else 25
+    batches: list[tuple[int, list[Segment]]] = [
+        (i // batch_size + 1, to_translate[i : i + batch_size])
+        for i in range(0, len(to_translate), batch_size)
+    ]
+
+    def _process_one_batch(batch_num: int, batch: list[Segment]) -> tuple[int, dict[str, str], bool]:
+        local_map: dict[str, str] = {}
+        local_fb = False
         try:
             if use_provider == "gemini":
                 res = _translate_batch_gemini(
                     segments,
                     batch,
                     gemini_key,
-                    settings.get("gemini_model") or "gemini-2.5-flash",
+                    settings.get("gemini_model") or "gemini-3.5-flash-lite",
                     eff,
+                    target_language=tgt_lang,
+                    style_id=cfg.style or "auto_smooth",
                 )
             elif use_provider == "openai":
                 res = _translate_batch_openai(
@@ -527,30 +988,58 @@ def translate_segments(
                     openai_key,
                     settings.get("openai_model") or "gpt-4o-mini",
                     eff,
+                    target_language=tgt_lang,
+                    style_id=cfg.style or "auto_smooth",
                 )
             else:
-                res = _translate_batch_google_free(segments, batch, eff, source_language=source_language)
-            translated_map.update(res)
+                g_kwargs = {"source_language": source_language}
+                if tgt_lang != "vi":
+                    g_kwargs["target_language"] = tgt_lang
+                res = _translate_batch_google_free(segments, batch, eff, **g_kwargs)
+            local_map.update(res)
             if use_provider != "google_free":
                 missing = [s for s in batch if not (res.get(s.id) or "").strip()]
                 if missing:
-                    used_google_fallback = True
+                    local_fb = True
                     if log:
                         log(
                             f"Lô {batch_num} thiếu {len(missing)}/{len(batch)} câu từ {use_provider} -> bổ sung bằng Google Dịch."
                         )
-                    fb = _translate_batch_google_free(segments, missing, eff, source_language=source_language)
-                    translated_map.update(fb)
+                    g_kwargs = {"source_language": source_language}
+                    if tgt_lang != "vi":
+                        g_kwargs["target_language"] = tgt_lang
+                    fb = _translate_batch_google_free(segments, missing, eff, **g_kwargs)
+                    local_map.update(fb)
             if log:
-                log(f"Đã dịch xong lô {batch_num} ({len(res)}/{len(batch)} câu).")
+                log(f"Đã dịch xong lô {batch_num}/{len(batches)} ({len(res)}/{len(batch)} câu).")
         except Exception as exc:
             if use_provider == "google_free":
                 raise
-            used_google_fallback = True
+            local_fb = True
             if log:
                 log(f"Cảnh báo dịch lô {batch_num} bằng {use_provider} lỗi ({exc}) -> fallback Google Dịch.")
-            res = _translate_batch_google_free(segments, batch, eff, source_language=source_language)
-            translated_map.update(res)
+            g_kwargs = {"source_language": source_language}
+            if tgt_lang != "vi":
+                g_kwargs["target_language"] = tgt_lang
+            res = _translate_batch_google_free(segments, batch, eff, **g_kwargs)
+            local_map.update(res)
+        return batch_num, local_map, local_fb
+
+    if len(batches) <= 1:
+        for b_num, b_segs in batches:
+            _, b_map, b_fb = _process_one_batch(b_num, b_segs)
+            translated_map.update(b_map)
+            if b_fb:
+                used_google_fallback = True
+    else:
+        max_workers = min(4 if use_provider in ("gemini", "openai") else 3, len(batches))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(_process_one_batch, b_num, b_segs) for b_num, b_segs in batches]
+            for fut in as_completed(futures):
+                _, b_map, b_fb = fut.result()
+                translated_map.update(b_map)
+                if b_fb:
+                    used_google_fallback = True
 
     updated: list[Segment] = []
     for seg in segments:
@@ -559,24 +1048,181 @@ def translate_segments(
             copy.vi_text = translated_map[seg.id]
         updated.append(copy)
 
-    # Polish fluency + enforce pronoun consistency when using Google Free or explicit non-auto style
+    # Always polish fluency + enforce consistent natural register for VI, JA, and EN
     translated_ids = {s.id for s in to_translate}
     need_fluency = use_provider == "google_free" or used_google_fallback
-    has_explicit_pronoun = bool(
-        (cfg.style and cfg.style != "auto_smooth")
-        or cfg.first_person.strip()
-        or cfg.second_person.strip()
-        or cfg.third_male.strip()
-        or cfg.person_noun.strip()
-    )
-    if need_fluency or has_explicit_pronoun:
-        updated, _ = polish_segment_list(
-            updated,
-            cfg=cfg,
-            title=title,
-            target_ids=translated_ids,
-            extra_context=context_note,
-            apply_fluency=need_fluency,
+    if tgt_lang == "vi":
+        has_explicit_pronoun = bool(
+            (cfg.style and cfg.style != "auto_smooth")
+            or cfg.first_person.strip()
+            or cfg.second_person.strip()
+            or cfg.third_male.strip()
+            or cfg.person_noun.strip()
         )
+        if need_fluency or has_explicit_pronoun:
+            updated, _ = polish_segment_list(
+                updated,
+                cfg=cfg,
+                title=title,
+                target_ids=translated_ids,
+                extra_context=context_note,
+                apply_fluency=need_fluency,
+            )
+    elif tgt_lang in ("zh", "ja", "en"):
+        if need_fluency or (cfg.style and cfg.style != "auto_smooth"):
+            updated, _ = polish_ja_en_segments(
+                updated,
+                target_language=tgt_lang,
+                cfg=cfg,
+                title=title,
+                target_ids=translated_ids,
+            )
+
+    # Rhythm-Sync Tightening: rút gọn tự nhiên các cụm từ thừa khi câu dịch dài hơn khung phát âm thực tế
+    over_llm_candidates: list[dict] = []
+    for idx_u, seg_u in enumerate(updated):
+        if seg_u.id not in translated_ids or not (seg_u.vi_text or "").strip():
+            continue
+        nxt_u = updated[idx_u + 1] if idx_u + 1 < len(updated) else None
+        bgt = _compute_segment_budget(seg_u, nxt_u, tgt_lang)
+        seg_u.vi_text = _tighten_text_for_budget(seg_u.vi_text, bgt["max"], tgt_lang)
+        cur_units = _count_target_units(seg_u.vi_text, tgt_lang)
+        if (
+            use_provider in ("gemini", "openai")
+            and cur_units > bgt["max"] + 2
+            and cur_units > int(bgt["max"] * 1.22)
+        ):
+            over_llm_candidates.append(
+                {
+                    "id": seg_u.id,
+                    "duration_sec": bgt["slot_sec"],
+                    "max_units": bgt["max"],
+                    "source_text": seg_u.source_text,
+                    "current_text": seg_u.vi_text,
+                }
+            )
+
+    if over_llm_candidates and use_provider in ("gemini", "openai"):
+        if log:
+            log(f"Đang cô đọng nhịp thoại song song cho {len(over_llm_candidates)} câu dài...")
+        condensed_map: dict[str, str] = {}
+        over_chunks = [over_llm_candidates[j : j + 30] for j in range(0, len(over_llm_candidates), 30)]
+        with ThreadPoolExecutor(max_workers=min(3, len(over_chunks))) as c_pool:
+            futs = [
+                c_pool.submit(
+                    _condense_overbudget_llm,
+                    sub_over,
+                    use_provider,
+                    settings,
+                    eff,
+                    tgt_lang,
+                )
+                for sub_over in over_chunks
+            ]
+            for f in as_completed(futs):
+                try:
+                    condensed_map.update(f.result())
+                except Exception:
+                    pass
+        if condensed_map:
+            for seg_u in updated:
+                cand = (condensed_map.get(seg_u.id) or "").strip()
+                if (
+                    cand
+                    and not _has_untranslated_source(cand, seg_u.source_text, tgt_lang)
+                    and _count_target_units(cand, tgt_lang) < _count_target_units(seg_u.vi_text, tgt_lang)
+                ):
+                    seg_u.vi_text = cand
+
+    # Auto-split any oversized translated paragraph into crisp 1-2 line screen-safe subtitle cards!
+    if target_set is None:
+        updated = split_oversized_translated_segments(updated, target_language=tgt_lang, log=log)
 
     return updated
+
+
+def _split_source_into_k(src_text: str, k: int) -> list[str]:
+    clean = (src_text or "").strip()
+    if not clean or k <= 1:
+        return [clean]
+    is_cjk = bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", clean))
+    pieces = [m.group(0).strip() for m in re.finditer(r"[^。！？；，、.!?;:—–]+[。！？；，、.!?;:—–]*", clean) if m.group(0).strip()]
+    if len(pieces) == k:
+        return pieces
+    if is_cjk:
+        n = len(clean)
+        return [clean[round(i * n / k) : max(round(i * n / k) + 1, round((i + 1) * n / k))].strip() for i in range(k)]
+    words = clean.split()
+    n = len(words)
+    return [" ".join(words[round(i * n / k) : max(round(i * n / k) + 1, round((i + 1) * n / k))]).strip() for i in range(k)]
+
+
+def split_oversized_translated_segments(
+    segments: list[Segment],
+    target_language: str = "vi",
+    log: Optional[Callable[[str], None]] = None,
+) -> list[Segment]:
+    """Tự động ngắt các câu đã dịch quá dài (> 15 từ VI/EN hoặc > 24 chữ ZH/JA) thành các thẻ 1-2 dòng gọn trên màn hình."""
+    if not segments:
+        return segments
+    import uuid
+
+    tgt = (target_language or "vi").lower()
+    is_cjk = tgt in ("zh", "ja")
+    target_u = 16 if is_cjk else 11
+    hard_max_u = 24 if is_cjk else 15
+
+    out: list[Segment] = []
+    split_count = 0
+    for seg in segments:
+        vi = (seg.vi_text or "").strip()
+        dur = max(0.20, seg.end - seg.start)
+        units = _count_target_units(vi, tgt)
+        char_triggered = (not is_cjk) and len(vi) > 78
+        max_parts = max(1, int((dur + 0.02) // 0.55))
+
+        if not vi or (units <= hard_max_u and not char_triggered) or max_parts <= 1:
+            out.append(seg)
+            continue
+
+        clauses = split_text_screen_safe(vi, target_u=target_u, hard_max_u=hard_max_u, is_cjk=is_cjk)
+        while len(clauses) > max_parts and len(clauses) > 1:
+            best_i = min(range(len(clauses) - 1), key=lambda i: len(clauses[i]) + len(clauses[i + 1]))
+            sep = "" if is_cjk else " "
+            clauses[best_i : best_i + 2] = [f"{clauses[best_i]}{sep}{clauses[best_i + 1]}".strip()]
+        if len(clauses) <= 1:
+            out.append(seg)
+            continue
+
+        split_count += 1
+        src_parts = _split_source_into_k(seg.source_text, len(clauses))
+        weights = [
+            max(2, _count_target_units(c, tgt)) + (1.1 if re.search(r"[。！？.!?]$", c) else 0.3)
+            for c in clauses
+        ]
+        tot_w = sum(weights)
+        usable_dur = max(0.25 * len(clauses), dur - 0.02 * (len(clauses) - 1))
+        cur_s = seg.start
+
+        for idx_c, clause in enumerate(clauses):
+            is_last = idx_c == len(clauses) - 1
+            part_dur = usable_dur * (weights[idx_c] / tot_w)
+            seg_e = seg.end if is_last else min(seg.end - 0.18 * (len(clauses) - 1 - idx_c), cur_s + part_dur)
+            cp = seg.model_copy()
+            cp.id = seg.id if idx_c == 0 else uuid.uuid4().hex[:8]
+            cp.start = round(cur_s, 3)
+            cp.end = round(max(cur_s + 0.22, seg_e), 3)
+            cp.source_text = src_parts[idx_c] if idx_c < len(src_parts) and src_parts[idx_c] else seg.source_text
+            cp.vi_text = clause
+            cp.tts_file = None
+            cp.tts_duration = 0.0
+            cp.applied_tempo = 1.0
+            cp.overflow = False
+            out.append(cp)
+            cur_s = round(seg_e + 0.02, 3)
+
+    if split_count and log:
+        log(f"Đã tự động ngắt {split_count} câu dài thành các thẻ phụ đề 1–2 dòng gọn đẹp trên màn hình.")
+    for idx_f, s_f in enumerate(out, start=1):
+        s_f.index = idx_f
+    return out

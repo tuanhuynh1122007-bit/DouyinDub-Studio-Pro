@@ -32,6 +32,7 @@ from models.schemas import (
     Project,
     Segment,
     SettingsUpdate,
+    SubtitleStyle,
     TranscribeRequest,
     TranslateRequest,
     VoicePreviewRequest,
@@ -40,8 +41,15 @@ from services.downloader import download_video_from_url, import_local_video_file
 from services.job_manager import job_manager
 from services.ocr_service import extract_ocr_subtitles
 from services.renderer import render_project_mp4
-from services.stt_service import detect_whisper_device, extract_wav_16k, transcribe_video
+from services.stt_service import (
+    align_audio_with_ocr_segments,
+    detect_whisper_device,
+    extract_wav_16k,
+    split_long_source_segments,
+    transcribe_video,
+)
 from services.translator import translate_segments
+from services.ja_en_polisher import polish_ja_en_segments
 from services.vi_polisher import TRANSLATION_STYLE_PRESETS, polish_segment_list
 from services.tts_service import generate_all_tts, regenerate_single_segment
 from services.voice_analyzer import analyze_segments_gender
@@ -285,17 +293,27 @@ def import_from_url(req: ImportUrlRequest):
             job_manager.update_job(job.id, progress=15, step="Đang tải video không logo...")
             res = download_video_from_url(req.url_or_text, project_dir, log)
             meta = res["meta"]
+            mw = int(meta["width"] or 1080)
+            mh = int(meta["height"] or 1920)
+            is_port = mh >= mw
+            auto_fs = max(18, min(52, round(mh * (0.023 if is_port else 0.038))))
+            auto_mv = max(24, min(220, round(mh * (0.073 if is_port else 0.065))))
             project = Project(
                 id=project_id,
                 title=req.title or res["title"],
                 source_url=res["url"],
                 platform=res["platform"],
-                width=meta["width"],
-                height=meta["height"],
+                width=mw,
+                height=mh,
                 fps=meta["fps"],
                 duration=meta["duration"],
                 has_audio=meta["has_audio"],
                 thumbnail_file=res["thumbnail_file"],
+                subtitle_style=SubtitleStyle(
+                    font_size=auto_fs,
+                    outline_width=max(2, round(auto_fs / 15)),
+                    margin_v=auto_mv,
+                ),
                 blur_boxes=[
                     BlurBox(
                         id=uuid.uuid4().hex[:8],
@@ -341,18 +359,28 @@ async def upload_local_video(file: UploadFile = File(...)):
         tmp_path.unlink(missing_ok=True)
 
     meta = res["meta"]
+    mw = int(meta["width"] or 1080)
+    mh = int(meta["height"] or 1920)
+    is_port = mh >= mw
+    auto_fs = max(18, min(52, round(mh * (0.023 if is_port else 0.038))))
+    auto_mv = max(24, min(220, round(mh * (0.073 if is_port else 0.065))))
     title = Path(file.filename or "Video tải lên").stem
     project = Project(
         id=project_id,
         title=title,
         source_url="",
         platform="local",
-        width=meta["width"],
-        height=meta["height"],
+        width=mw,
+        height=mh,
         fps=meta["fps"],
         duration=meta["duration"],
         has_audio=meta["has_audio"],
         thumbnail_file=res["thumbnail_file"],
+        subtitle_style=SubtitleStyle(
+            font_size=auto_fs,
+            outline_width=max(2, round(auto_fs / 15)),
+            margin_v=auto_mv,
+        ),
         blur_boxes=[
             BlurBox(
                 id=uuid.uuid4().hex[:8],
@@ -392,16 +420,64 @@ def run_transcribe(project_id: str, req: TranscribeRequest):
         segments: list[Segment] = []
         detected_lang = req.language or "zh"
 
-        if req.mode in ("auto_ocr", "ocr_only"):
+        if req.mode == "hybrid_audio_ocr":
+            from concurrent.futures import ThreadPoolExecutor
+
+            _prog(8, "Đang chạy song song Nghe giọng chuẩn 5ms + Khớp phụ đề khung hình...")
+            ocr_lang_hint = (
+                req.language if (req.language and req.language != "auto") else (project.language or "zh")
+            )
+
+            with ThreadPoolExecutor(max_workers=2) as hybrid_pool:
+                fut_audio = hybrid_pool.submit(
+                    transcribe_video,
+                    project_dir,
+                    req.language,
+                    req.whisper_model,
+                    log,
+                    lambda p, m: _prog(min(74, max(10, int(p * 0.85))), m),
+                )
+                fut_ocr = hybrid_pool.submit(
+                    extract_ocr_subtitles,
+                    video_path,
+                    project.width,
+                    project.height,
+                    project.duration,
+                    project.blur_boxes,
+                    ocr_lang_hint,
+                    log,
+                    None,
+                    True,
+                )
+                audio_segs, detected_lang = fut_audio.result()
+                try:
+                    ocr_segs = fut_ocr.result()
+                except Exception as ocr_exc:
+                    log(f"Bỏ qua nhánh OCR phụ trợ ({ocr_exc}) -> dùng thuần mốc giọng nói.")
+                    ocr_segs = []
+
+            _prog(76, "Đang hợp nhất mốc mở miệng 5ms với mặt chữ phụ đề gốc...")
+            segments = split_long_source_segments(
+                align_audio_with_ocr_segments(
+                    audio_segs=audio_segs,
+                    ocr_segs=ocr_segs,
+                    wav_path=wav_path,
+                    log=log,
+                )
+            )
+        elif req.mode in ("auto_ocr", "ocr_only"):
             _prog(10, "Đang quét phụ đề có sẵn trên khung hình (OCR)...")
-            ocr_segs = extract_ocr_subtitles(
-                video_path=video_path,
-                project_w=project.width,
-                project_h=project.height,
-                duration=project.duration,
-                blur_boxes=project.blur_boxes,
-                log=log,
-                progress_cb=_prog,
+            ocr_segs = split_long_source_segments(
+                extract_ocr_subtitles(
+                    video_path=video_path,
+                    project_w=project.width,
+                    project_h=project.height,
+                    duration=project.duration,
+                    blur_boxes=project.blur_boxes,
+                    language=req.language or project.language or "zh",
+                    log=log,
+                    progress_cb=_prog,
+                )
             )
             if req.mode == "ocr_only" or len(ocr_segs) >= 2:
                 segments = ocr_segs
@@ -409,13 +485,14 @@ def run_transcribe(project_id: str, req: TranscribeRequest):
                     _prog(70, "Đang tách âm thanh để phân tích giọng Nam/Nữ...")
                     extract_wav_16k(video_path, wav_path)
 
-        if not segments and req.mode != "ocr_only":
-            _prog(20, "Không có phụ đề cứng -> chuyển sang tách giọng nói (Whisper)...")
+        if not segments and req.mode not in ("ocr_only", "hybrid_audio_ocr"):
+            _prog(15, "Đang nghe chuyên sâu giọng nói & căn nhịp âm thanh (Whisper Pro)...")
             segments, detected_lang = transcribe_video(
                 project_dir,
                 language=req.language,
                 whisper_model=req.whisper_model,
                 log=log,
+                progress_cb=_prog,
             )
 
         _prog(80, "Đang phân tích tần số F0 đoán Nam/Nữ cho từng câu...")
@@ -455,15 +532,26 @@ def get_translation_styles():
 
 @app.post("/api/projects/{project_id}/translate")
 def run_translate(project_id: str, req: TranslateRequest):
-    _load_project_or_http(project_id)
-    job = job_manager.create_job("translate", project_id=project_id, step="Đang dịch sang tiếng Việt...")
+    proj = _load_project_or_http(project_id)
+    target_lang = req.target_language or proj.target_language or "vi"
+    lang_labels = {"vi": "tiếng Việt", "zh": "tiếng Trung", "ja": "tiếng Nhật", "en": "tiếng Anh"}
+    job = job_manager.create_job(
+        "translate",
+        project_id=project_id,
+        step=f"Đang dịch sang {lang_labels.get(target_lang, target_lang)}...",
+    )
 
     def _task(log):
-        job_manager.update_job(job.id, progress=20, step="Đang dịch ngữ cảnh & chuẩn hóa xưng hô...")
+        job_manager.update_job(
+            job.id,
+            progress=20,
+            step=f"Đang dịch ngữ cảnh sang {lang_labels.get(target_lang, target_lang)}...",
+        )
         fresh = job_manager.load_project(project_id)
         cfg = req.translation_config or fresh.translation_config
         if req.translation_config:
             fresh.translation_config = req.translation_config
+        fresh.target_language = target_lang
         ctx = req.context_note or cfg.context_note or fresh.title or ""
         updated_segs = translate_segments(
             fresh.segments,
@@ -471,6 +559,7 @@ def run_translate(project_id: str, req: TranslateRequest):
             context_note=ctx,
             translation_config=cfg,
             source_language=fresh.language or "zh",
+            target_language=target_lang,
             title=fresh.title or "",
             log=log,
         )
@@ -488,6 +577,19 @@ def polish_subtitles(project_id: str, req: PolishSubtitlesRequest):
     cfg = req.translation_config or project.translation_config
     project.translation_config = cfg
     target_ids = set(req.segment_ids) if req.segment_ids else None
+    tgt_lang = (project.target_language or "vi").lower()
+    if tgt_lang in ("zh", "ja", "en"):
+        updated, eff_style = polish_ja_en_segments(
+            project.segments,
+            target_language=tgt_lang,
+            cfg=cfg,
+            title=project.title or "",
+            target_ids=target_ids,
+        )
+        project.segments = updated
+        saved = job_manager.save_project(project)
+        return {"project": saved.model_dump(), "effective_style": eff_style}
+
     updated, eff = polish_segment_list(
         project.segments,
         cfg=cfg,

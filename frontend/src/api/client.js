@@ -1,3 +1,9 @@
+import {
+  isStandaloneNativeApp,
+  standaloneApi,
+  standaloneMediaUrls,
+} from '../mobile/standaloneEngine'
+
 const API_BASE = '/api'
 
 async function request(path, options = {}) {
@@ -23,7 +29,8 @@ async function request(path, options = {}) {
   return res
 }
 
-export const api = {
+const desktopApi = {
+  isStandalone: false,
   health: () => request('/health'),
 
   getSettings: () => request('/settings'),
@@ -56,7 +63,7 @@ export const api = {
       body: JSON.stringify({ url_or_text: urlOrText, title }),
     }),
 
-  uploadVideo: async (file) => {
+  uploadVideo: async (file, _onProgress = null) => {
     const fd = new FormData()
     fd.append('file', file)
     return request('/projects/upload', { method: 'POST', body: fd })
@@ -69,7 +76,10 @@ export const api = {
       body: JSON.stringify({ language, whisper_model: whisperModel, mode }),
     }),
 
-  translate: (id, { segmentIds = null, contextNote = '', translationConfig = null } = {}) =>
+  translate: (
+    id,
+    { segmentIds = null, contextNote = '', translationConfig = null, targetLanguage = null } = {}
+  ) =>
     request(`/projects/${id}/translate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -77,6 +87,7 @@ export const api = {
         segment_ids: segmentIds,
         context_note: contextNote,
         translation_config: translationConfig,
+        target_language: targetLanguage,
       }),
     }),
 
@@ -142,6 +153,19 @@ export const api = {
   openProjectFolder: (id) =>
     request(`/projects/${id}/open-folder`, { method: 'POST' }),
 
+  setPlayerFullscreen: async ({ fullscreen = false, orientation = 'sensor' } = {}) => {
+    try {
+      if (fullscreen && orientation && orientation !== 'sensor' && orientation !== 'unspecified') {
+        await window.screen?.orientation?.lock?.(orientation)
+      } else if (!fullscreen) {
+        window.screen?.orientation?.unlock?.()
+      }
+    } catch {
+      // Desktop browsers ignore screen.orientation.lock; safe to ignore
+    }
+    return { ok: true }
+  },
+
   exportSrtText: async (id) => {
     const res = await fetch(`${API_BASE}/projects/${id}/export-srt`)
     if (!res.ok) throw new Error('Không thể xuất SRT')
@@ -173,7 +197,7 @@ export const api = {
   },
 }
 
-export const mediaUrls = {
+const desktopMediaUrls = {
   sourceVideo: (id, v = '') => `${API_BASE}/projects/${id}/source-video?v=${v}`,
   dubPreview: (id, v = '') => `${API_BASE}/projects/${id}/dub-preview?v=${v}`,
   segmentAudio: (id, segId, v = '') =>
@@ -182,3 +206,11 @@ export const mediaUrls = {
     `${API_BASE}/projects/${id}/output-video?download=${download ? 1 : 0}&v=${v}`,
   thumbnail: (id) => `${API_BASE}/projects/${id}/thumbnail`,
 }
+
+export const api = isStandaloneNativeApp()
+  ? { ...standaloneApi, isStandalone: true }
+  : desktopApi
+
+export const mediaUrls = isStandaloneNativeApp()
+  ? standaloneMediaUrls
+  : desktopMediaUrls

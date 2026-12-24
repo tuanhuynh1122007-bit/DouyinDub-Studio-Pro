@@ -182,4 +182,88 @@ test('VideoCanvas does not remount video via key={videoSrc} and App does not run
   // TopBar must not call Date.now() in JSX render
   const topBarSrc = srcFile('components/TopBar.jsx')
   assert.equal(topBarSrc.includes('Date.now()'), false, 'TopBar must use mediaVersion prop instead of Date.now()')
+
+  // VideoCanvas includes fullscreen, rotation, and double-tap ±10s seek support without remounting <video>
+  assert.ok(videoCanvasSrc.includes('toggleFullscreen'), 'VideoCanvas should expose fullscreen toggle')
+  assert.ok(videoCanvasSrc.includes('handleRotateFullscreen'), 'VideoCanvas should expose screen rotation toggle')
+  assert.ok(videoCanvasSrc.includes('seekByDelta(-10'), 'VideoCanvas should support -10s rewind')
+  assert.ok(videoCanvasSrc.includes('seekByDelta(10'), 'VideoCanvas should support +10s fast-forward')
+})
+
+// 6. Long marathon sentences auto-split into crisp 1-2 line screen-safe subtitle cards without timestamp overlap
+test('splitLongSourceSegmentsMobile and splitOversizedTranslatedSegmentsMobile break full-screen walls into 1-2 line cards', async () => {
+  const {
+    splitLongSourceSegmentsMobile,
+    splitOversizedTranslatedSegmentsMobile,
+    countTargetUnits,
+  } = await import('../src/mobile/mobileTranslator.js')
+
+  const longSrc = [
+    {
+      id: 'long1',
+      index: 1,
+      start: 2.0,
+      end: 10.2,
+      source_text: '他万万没想到，眼前这个看似普通的少年，竟然就是当年威震三界的九天玄帝，今日一战恐怕在所难免！',
+      vi_text: '',
+      gender: 'male',
+    },
+  ]
+  const splitSrc = splitLongSourceSegmentsMobile(longSrc)
+  assert.ok(splitSrc.length >= 3, `Expected >= 3 short clauses, got ${splitSrc.length}`)
+  for (let i = 0; i < splitSrc.length; i++) {
+    assert.ok(splitSrc[i].end > splitSrc[i].start)
+    if (i > 0) assert.ok(splitSrc[i].start >= splitSrc[i - 1].end)
+  }
+
+  const giantTranslated = [
+    {
+      id: 'tr1',
+      index: 1,
+      start: 1.0,
+      end: 9.6,
+      source_text: '他万万没想到眼前这个看似普通的少年竟然就是当年威震三界的九天玄帝今日一战恐怕在所难免',
+      vi_text:
+        'Hắn vạn lần không ngờ tới thiếu niên nhìn có vẻ bình thường trước mắt này, vậy mà lại chính là Cửu Thiên Huyền Đế từng uy chấn tam giới năm xưa, trận chiến hôm nay e rằng khó lòng tránh khỏi!',
+      gender: 'male',
+      voice_preset: 'male_story',
+      voice_name: 'vi-VN-NamMinhNeural',
+    },
+  ]
+  const splitVi = splitOversizedTranslatedSegmentsMobile(giantTranslated, 'vi')
+  assert.ok(splitVi.length >= 3, `Expected >= 3 screen-safe Vietnamese cards, got ${splitVi.length}`)
+  for (let i = 0; i < splitVi.length; i++) {
+    const words = countTargetUnits(splitVi[i].vi_text, 'vi')
+    assert.ok(words <= 17, `Card ${i} still too long (${words} words): ${splitVi[i].vi_text}`)
+    assert.equal(splitVi[i].voice_preset, 'male_story')
+    if (i > 0) assert.ok(splitVi[i].start >= splitVi[i - 1].end)
+  }
+})
+
+// 7. Phone landscape rotation must NOT flip isDesktop (unmounting VideoCanvas) or trap z-index below TopBar
+test('isDesktopStudioViewport keeps phones in mobile tree across portrait/landscape rotation and avoids z-10 trap', async () => {
+  const { isDesktopStudioViewport } = await import('../src/utils/projectWorkflow.js')
+
+  // Phone portrait (393x851) -> mobile
+  assert.equal(isDesktopStudioViewport(393, 851, true), false)
+  assert.equal(isDesktopStudioViewport(393, 851, false), false)
+
+  // Phone rotated to landscape (851x393, 932x430, even 1080x480 tall phones!) -> MUST stay mobile so VideoCanvas never unmounts!
+  assert.equal(isDesktopStudioViewport(851, 393, true), false)
+  assert.equal(isDesktopStudioViewport(851, 393, false), false)
+  assert.equal(isDesktopStudioViewport(932, 430, true), false)
+  assert.equal(isDesktopStudioViewport(1080, 480, true), false)
+  assert.equal(isDesktopStudioViewport(1080, 480, false), false)
+
+  // Real laptops & PC monitors (1366x768, 1920x1080) -> desktop 4-pane studio
+  assert.equal(isDesktopStudioViewport(1366, 768, false), true)
+  assert.equal(isDesktopStudioViewport(1920, 1080, false), true)
+
+  // App.jsx must not trap VideoCanvas inside a relative z-10 container below TopBar (z-30)
+  const appSrc = srcFile('App.jsx')
+  assert.equal(
+    appSrc.includes('relative z-10 flex min-h-0 flex-1'),
+    false,
+    'App.jsx must not trap fullscreen VideoCanvas inside a z-10 stacking context below TopBar'
+  )
 })

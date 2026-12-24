@@ -2,11 +2,19 @@ import React, { useEffect, useState } from 'react'
 import { CheckCircle2, KeyRound, Save, Upload, X } from 'lucide-react'
 import { api } from '../api/client'
 
+const GEMINI_MODEL_OPTIONS = [
+  { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (Nhanh & ổn định nhất — Khuyên dùng)' },
+  { id: 'gemini-4-helium', label: 'gemini-4-helium (Helium — Cân bằng tốc độ & chất lượng)' },
+  { id: 'gemini-helium', label: 'gemini-helium (Helium — Bản tự cập nhật)' },
+  { id: 'gemini-4-neon', label: 'gemini-4-neon (Neon — Suy luận sâu, cần quota/billing)' },
+  { id: 'gemini-3.5-flash', label: 'gemini-3.5-flash (Nhanh, chất lượng tốt)' },
+]
+
 export default function SettingsModal({ open, onClose, onSaved }) {
   const [form, setForm] = useState({
     translation_provider: 'auto',
     gemini_api_key: '',
-    gemini_model: 'gemini-2.5-flash',
+    gemini_model: 'gemini-3.5-flash-lite',
     openai_base_url: 'https://api.openai.com/v1',
     openai_api_key: '',
     openai_model: 'gpt-4o-mini',
@@ -19,6 +27,7 @@ export default function SettingsModal({ open, onClose, onSaved }) {
   const [saving, setSaving] = useState(false)
   const [cookieMsg, setCookieMsg] = useState('')
   const [error, setError] = useState('')
+  const [customModelMode, setCustomModelMode] = useState(false)
 
   useEffect(() => {
     if (!open) return
@@ -173,12 +182,38 @@ export default function SettingsModal({ open, onClose, onSaved }) {
               </div>
               <div>
                 <label className="mb-1 block text-slate-400">Gemini Model</label>
-                <input
-                  type="text"
-                  value={form.gemini_model}
-                  onChange={(e) => setForm({ ...form, gemini_model: e.target.value })}
+                <select
+                  value={
+                    !customModelMode && GEMINI_MODEL_OPTIONS.some((o) => o.id === form.gemini_model)
+                      ? form.gemini_model
+                      : '__custom__'
+                  }
+                  onChange={(e) => {
+                    if (e.target.value === '__custom__') {
+                      setCustomModelMode(true)
+                    } else {
+                      setCustomModelMode(false)
+                      setForm({ ...form, gemini_model: e.target.value })
+                    }
+                  }}
                   className="h-9 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-slate-100"
-                />
+                >
+                  {GEMINI_MODEL_OPTIONS.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.label}
+                    </option>
+                  ))}
+                  <option value="__custom__">Tùy chỉnh (nhập bên dưới)</option>
+                </select>
+                {(customModelMode || !GEMINI_MODEL_OPTIONS.some((o) => o.id === form.gemini_model)) && (
+                  <input
+                    type="text"
+                    value={form.gemini_model}
+                    onChange={(e) => setForm({ ...form, gemini_model: e.target.value })}
+                    placeholder="VD: gemini-4-helium"
+                    className="mt-1.5 h-8 w-full rounded-lg border border-indigo-500/60 bg-slate-900 px-2.5 text-slate-100"
+                  />
+                )}
               </div>
             </div>
 

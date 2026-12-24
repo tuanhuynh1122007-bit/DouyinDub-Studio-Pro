@@ -117,6 +117,28 @@ def generate_ass_file(project: Project, ass_path: Path) -> Path:
         an_mid = align_mid_map.get(style.align, 5)
         pos_tag = f"{{\\an{an_mid}\\pos({px},{py})}}"
 
+    style_font = style.font_name
+    has_jp_glyphs = any(
+        re.search(r"[\u3040-\u30ff]", (s.vi_text or s.source_text or ""))
+        for s in project.segments
+    )
+    has_hanzi_glyphs = any(
+        re.search(r"[\u4e00-\u9fff]", (s.vi_text or s.source_text or ""))
+        for s in project.segments
+    )
+    if (project.target_language == "ja" or has_jp_glyphs) and style_font in (
+        "Be Vietnam Pro",
+        "Montserrat",
+        "Arial",
+    ):
+        style_font = "Meiryo"
+    elif (project.target_language == "zh" or has_hanzi_glyphs) and style_font in (
+        "Be Vietnam Pro",
+        "Montserrat",
+        "Arial",
+    ):
+        style_font = "Microsoft YaHei"
+
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {w}
@@ -126,7 +148,7 @@ WrapStyle: 1
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{style.font_name},{style.font_size},{primary},&H000000FF,{outline},{back},{bold_flag},0,0,0,100,100,0,0,{border_style},{outline_w},{shadow_w},{style_alignment},36,36,{style.margin_v},1
+Style: Default,{style_font},{style.font_size},{primary},&H000000FF,{outline},{back},{bold_flag},0,0,0,100,100,0,0,{border_style},{outline_w},{shadow_w},{style_alignment},36,36,{style.margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text

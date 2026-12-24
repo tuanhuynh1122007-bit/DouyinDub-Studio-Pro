@@ -9,7 +9,23 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-VoiceName = Literal["vi-VN-HoaiMyNeural", "vi-VN-NamMinhNeural"]
+VoiceName = Literal[
+    "vi-VN-HoaiMyNeural",
+    "vi-VN-NamMinhNeural",
+    "ja-JP-NanamiNeural",
+    "ja-JP-KeitaNeural",
+    "en-US-JennyNeural",
+    "en-US-AvaNeural",
+    "en-US-AriaNeural",
+    "en-US-GuyNeural",
+    "en-US-AndrewNeural",
+    "en-US-ChristopherNeural",
+    "zh-CN-XiaoxiaoNeural",
+    "zh-CN-XiaoyiNeural",
+    "zh-CN-YunxiNeural",
+    "zh-CN-YunjianNeural",
+]
+TargetLanguage = Literal["vi", "zh", "ja", "en"]
 GenderType = Literal["male", "female"]
 DetectedGenderType = Literal["male", "female", "unknown"]
 BlurMode = Literal["boxblur", "frosted_dark", "solid"]
@@ -112,6 +128,7 @@ class Project(BaseModel):
     dub_preview_file: Optional[str] = None
     output_video_file: Optional[str] = None
     language: str = "zh"
+    target_language: TargetLanguage = "vi"
     segments: list[Segment] = Field(default_factory=list)
     blur_boxes: list[BlurBox] = Field(default_factory=list)
     subtitle_style: SubtitleStyle = Field(default_factory=SubtitleStyle)
@@ -143,12 +160,12 @@ class ImportUrlRequest(BaseModel):
 class TranscribeRequest(BaseModel):
     language: str = "zh"
     whisper_model: Optional[str] = None
-    mode: Literal["auto_ocr", "ocr_only", "whisper_only"] = "auto_ocr"
+    mode: Literal["auto_ocr", "hybrid_audio_ocr", "ocr_only", "whisper_only"] = "auto_ocr"
 
 
 class TranslateRequest(BaseModel):
     segment_ids: Optional[list[str]] = None
-    target_language: str = "vi"
+    target_language: Optional[TargetLanguage] = None
     context_note: str = ""
     translation_config: Optional[TranslationConfig] = None
 

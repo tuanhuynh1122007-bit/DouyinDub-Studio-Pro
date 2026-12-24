@@ -76,6 +76,9 @@ _FANTASY_CJK_CUES = (
     "陛下", "朕", "贫道", "贫僧", "老夫", "尔等", "师兄", "师姐", "师弟", "师妹",
     "师父", "法宝", "丹药", "修炼", "突破", "境界", "异兽", "真火", "老祖", "前辈",
     "蝼蚁", "妖孽", "天庭", "太上", "大圣", "道长", "施主", "封神",
+    # Japanese anime / fantasy / samurai cues
+    "侍", "魔王", "魔法", "貴様", "お前", "拙者", "殿", "勇者", "魔物", "妖精",
+    "忍者", "奥義", "技", "術", "姫", "陛下", "神様",
 )
 
 _FANTASY_VI_CUES = (
@@ -541,6 +544,69 @@ def _polish_fluency_vi(text: str, eff: EffectivePronouns) -> str:
             lambda m: ("Chuyện cấp bách của " if m.group(0)[0].isupper() else "chuyện cấp bách của ") + eff.first_plural,
             s,
         )
+
+    # Natural JA->VI & EN->VI calque fixes (removes stiff literal phrasing)
+    s = re.sub(
+        r"\b[Tt]ôi\s+không\s+thể\s+tin\s+được\s+(?:rằng|là)\b",
+        lambda m: _match_case("không thể tin nổi", m.group(0)),
+        s,
+    )
+    s = re.sub(
+        r"\b[Đđ]iều\s+đó\s+có\s+nghĩa\s+là\b",
+        lambda m: _match_case("nghĩa là", m.group(0)),
+        s,
+    )
+    s = re.sub(
+        r"\b[Cc]ó\s+vẻ\s+như\s+là\b",
+        lambda m: _match_case("có vẻ", m.group(0)),
+        s,
+    )
+    s = re.sub(
+        r"\b[Đđ]iều\s+gì\s+đang\s+xảy\s+ra\b",
+        lambda m: _match_case("chuyện gì đang xảy ra", m.group(0)),
+        s,
+    )
+    s = re.sub(
+        r"\b[Bb]ạn\s+có\s+nghiêm\s+túc\s+không\b",
+        lambda m: _match_case("nói thật đấy à", m.group(0)),
+        s,
+    )
+    s = re.sub(
+        r"\b[Đđ]ừng\s+lo\s+lắng\b",
+        lambda m: _match_case("đừng lo", m.group(0)),
+        s,
+    )
+    s = re.sub(
+        r"\b[Xx]in\s+hãy\s+nhanh\s+lên\b|\b[Hh]ãy\s+nhanh\s+lên\b",
+        lambda m: _match_case("nhanh lên", m.group(0)),
+        s,
+    )
+    s = re.sub(
+        r"\bvào\s+lúc\s+này\b",
+        "lúc này",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
+        r"\b[Tt]ôi\s+sẽ\s+không\s+bao\s+giờ\s+để\b",
+        lambda m: _match_case("tôi quyết không để", m.group(0)),
+        s,
+    )
+    s = re.sub(
+        r"\b[Tt]ôi\s+hiểu\s+điều\s+đó\b",
+        lambda m: _match_case("tôi hiểu rồi", m.group(0)),
+        s,
+    )
+    s = re.sub(
+        r"\b[Tt]ôi\s+nghĩ\s+rằng\b",
+        lambda m: _match_case("tôi nghĩ", m.group(0)),
+        s,
+    )
+    s = re.sub(
+        r"\b[Cc]ảm\s+ơn\s+bạn\s+rất\s+nhiều\b",
+        lambda m: _match_case("đa tạ" if eff.is_fantasy else "cảm ơn nhiều nhé", m.group(0)),
+        s,
+    )
 
     # Remove leftover lone trailing period if inside very short phrase? Keep ? ! ..., drop dangling "." after spaces
     s = re.sub(r"\s+\.\s*$", ".", s)

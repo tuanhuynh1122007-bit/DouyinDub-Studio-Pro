@@ -21,7 +21,10 @@ import {
   X,
 } from 'lucide-react'
 import { mediaUrls } from '../api/client'
-import { PRONOUN_OPTIONS, TRANSLATION_STYLE_PRESETS } from '../constants/translationStyles'
+import {
+  getStylePresetsForTarget,
+  PRONOUN_OPTIONS,
+} from '../constants/translationStyles'
 
 function PronounField({ label, value, options, defaultHint = 'Theo kiểu', onChange }) {
   const [customMode, setCustomMode] = useState(false)
@@ -98,6 +101,7 @@ function SubtitleEditor({
   showPronounBar,
   setShowPronounBar,
   hiddenCompact,
+  mobileFullWidth = false,
   onChangeSegments,
   onSelectTranslationStyle,
   onUpdateTranslationConfig,
@@ -128,6 +132,11 @@ function SubtitleEditor({
     if (!onlyOverflow) return segments
     return segments.filter((s) => s.overflow)
   }, [segments, onlyOverflow])
+
+  const origIndexMap = useMemo(
+    () => new Map(segments.map((s, idx) => [s.id, idx])),
+    [segments]
+  )
 
   const overflowCount = useMemo(
     () => segments.filter((s) => s.overflow).length,
@@ -256,70 +265,87 @@ function SubtitleEditor({
     segAudioRef.current.play().catch(() => {})
   }
 
+  const targetColTitle =
+    project?.target_language === 'zh'
+      ? 'Tiếng Trung (Chỉnh sửa)'
+      : project?.target_language === 'ja'
+      ? 'Tiếng Nhật (Chỉnh sửa)'
+      : project?.target_language === 'en'
+      ? 'Tiếng Anh (Chỉnh sửa)'
+      : 'Tiếng Việt (Chỉnh sửa)'
+
   return (
     <section
-      className={`flex shrink-0 flex-col border-t border-slate-800 bg-slate-900/95 transition-all ${
-        hiddenCompact
-          ? 'h-11 overflow-hidden'
-          : expanded
-          ? 'h-[56vh]'
-          : showPronounBar
-          ? 'h-[45vh] min-h-[290px]'
-          : 'h-56 xl:h-64'
+      className={`studio-glass flex flex-col transition-all ${
+        mobileFullWidth
+          ? 'h-full w-full flex-1 overflow-hidden rounded-2xl'
+          : `shrink-0 border-t border-white/10 ${
+              hiddenCompact
+                ? 'h-12 overflow-hidden'
+                : expanded
+                ? 'h-[56vh]'
+                : showPronounBar
+                ? 'h-[45vh] min-h-[295px]'
+                : 'h-60 xl:h-68'
+            }`
       }`}
     >
       <audio ref={segAudioRef} className="hidden" />
 
       {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3 py-1.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-3.5 py-2 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="font-bold text-slate-200">
-            Bảng phụ đề & Phân vai ({segments.length} câu)
+          <span className="text-[13px] font-extrabold text-slate-100">
+            Phụ đề & Phân vai ({segments.length})
           </span>
 
           <button
             type="button"
             onClick={() => handleInsertAfter(segments.length - 1)}
-            className="flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+            className="flex items-center gap-1 rounded-lg border border-white/10 bg-slate-800/90 px-2.5 py-1.5 text-xs font-semibold text-slate-200 transition hover:bg-slate-700"
           >
-            <Plus className="h-3 w-3 text-emerald-400" />
+            <Plus className="h-3.5 w-3.5 text-emerald-400" />
             <span>Thêm câu</span>
           </button>
 
           <button
             type="button"
             onClick={() => setShowFindReplace((v) => !v)}
-            className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium transition ${
+            className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
               showFindReplace
-                ? 'border-indigo-500 bg-indigo-600/20 text-indigo-200'
-                : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
+                ? 'border-indigo-400/70 bg-indigo-500/20 text-indigo-200'
+                : 'border-white/10 bg-slate-800/90 text-slate-300 hover:bg-slate-700'
             }`}
           >
-            <Replace className="h-3 w-3" />
-            <span>Tìm & Thay thế</span>
+            <Replace className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Tìm & Thay thế</span>
           </button>
 
           <button
             type="button"
             onClick={() => setShowPronounBar?.((v) => !v)}
-            className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium transition ${
+            className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
               showPronounBar
-                ? 'border-amber-500 bg-amber-500/20 text-amber-200'
-                : 'border-slate-700 bg-slate-800 text-amber-300 hover:bg-slate-700'
+                ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                : 'border-white/10 bg-slate-800/90 text-amber-300 hover:bg-slate-700'
             }`}
-            title="Chỉnh xưng hô (ta, ngươi, tôi, hắn, kẻ...) & làm mượt câu dịch"
+            title="Chỉnh giọng văn & xưng hô tự nhiên, không đơ máy móc"
           >
-            <Users className="h-3 w-3 text-amber-400" />
-            <span>Xưng hô & Làm mượt</span>
+            <Users className="h-3.5 w-3.5 text-amber-400" />
+            <span>
+              {(project?.target_language || 'vi') === 'vi'
+                ? 'Xưng hô & Làm mượt'
+                : 'Giọng văn & Làm mượt'}
+            </span>
           </button>
 
           <button
             type="button"
             onClick={onExportSrt}
             disabled={!segments.length}
-            className="flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-700 disabled:opacity-40"
+            className="hidden sm:flex items-center gap-1 rounded-lg border border-white/10 bg-slate-800/90 px-2.5 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-700 disabled:opacity-40"
           >
-            <Download className="h-3 w-3" />
+            <Download className="h-3.5 w-3.5" />
             <span>Xuất .SRT</span>
           </button>
 
@@ -340,51 +366,53 @@ function SubtitleEditor({
           <button
             type="button"
             onClick={() => srtInputRef.current?.click()}
-            className="flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-700"
+            className="hidden sm:flex items-center gap-1 rounded-lg border border-white/10 bg-slate-800/90 px-2.5 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-700"
           >
-            <FileUp className="h-3 w-3" />
+            <FileUp className="h-3.5 w-3.5" />
             <span>Nhập .SRT</span>
           </button>
 
           <button
             type="button"
             onClick={() => setOnlyOverflow((v) => !v)}
-            className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium transition ${
+            className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
               onlyOverflow
-                ? 'border-rose-500 bg-rose-500/20 text-rose-300'
-                : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
+                ? 'border-rose-400/70 bg-rose-500/20 text-rose-200'
+                : 'border-white/10 bg-slate-800/90 text-slate-300 hover:bg-slate-700'
             }`}
           >
-            <AlertTriangle className="h-3 w-3 text-amber-400" />
-            <span>Chỉ hiện câu tràn ({overflowCount})</span>
+            <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
+            <span>Tràn ({overflowCount})</span>
           </button>
         </div>
 
         <div className="flex items-center gap-2">
-          <span className="hidden xl:inline text-[11px] text-slate-500">
+          <span className="hidden xl:inline text-xs text-slate-400">
             Space = Phát/Dừng · Ctrl+S = Lưu
           </span>
-          <button
-            type="button"
-            onClick={() => setExpanded((v) => !v)}
-            className="flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
-            title={expanded ? 'Thu gọn bảng' : 'Mở rộng bảng để dễ sửa văn bản'}
-          >
-            {expanded ? (
-              <Minimize2 className="h-3 w-3 text-indigo-400" />
-            ) : (
-              <Maximize2 className="h-3 w-3 text-indigo-400" />
-            )}
-            <span>{expanded ? 'Thu gọn' : 'Mở rộng bảng'}</span>
-          </button>
+          {!mobileFullWidth && (
+            <button
+              type="button"
+              onClick={() => setExpanded((v) => !v)}
+              className="flex items-center gap-1 rounded-lg border border-white/10 bg-slate-800/90 px-2.5 py-1.5 text-xs font-semibold text-slate-200 transition hover:bg-slate-700"
+              title={expanded ? 'Thu gọn bảng' : 'Mở rộng bảng để dễ sửa văn bản'}
+            >
+              {expanded ? (
+                <Minimize2 className="h-3.5 w-3.5 text-indigo-400" />
+              ) : (
+                <Maximize2 className="h-3.5 w-3.5 text-indigo-400" />
+              )}
+              <span>{expanded ? 'Thu gọn' : 'Mở rộng'}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onSaveProject}
             disabled={saving}
-            className="flex items-center gap-1 rounded-lg bg-indigo-600/90 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+            className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-3 py-1.5 text-xs font-bold text-white shadow transition hover:from-indigo-500 hover:to-violet-500 disabled:opacity-50"
           >
-            <Save className="h-3 w-3" />
-            <span>{saving ? 'Đang lưu...' : 'Lưu (Ctrl+S)'}</span>
+            <Save className="h-3.5 w-3.5" />
+            <span>{saving ? 'Đang lưu...' : 'Lưu'}</span>
           </button>
         </div>
       </div>
@@ -394,8 +422,10 @@ function SubtitleEditor({
         <div className="space-y-1.5 border-b border-slate-800 bg-slate-950/85 px-3 py-1.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] font-semibold text-amber-300">Kiểu xưng hô:</span>
-              {TRANSLATION_STYLE_PRESETS.map((p) => (
+              <span className="text-[11px] font-semibold text-amber-300">
+                {(project?.target_language || 'vi') === 'vi' ? 'Kiểu xưng hô:' : 'Giọng văn:'}
+              </span>
+              {getStylePresetsForTarget(project?.target_language || 'vi').map((p) => (
                 <button
                   key={p.id}
                   type="button"
@@ -424,14 +454,18 @@ function SubtitleEditor({
                 ) : (
                   <Sparkles className="h-3 w-3" />
                 )}
-                <span>Áp dụng xưng hô & Làm mượt</span>
+                <span>
+                  {(project?.target_language || 'vi') === 'vi'
+                    ? 'Áp dụng xưng hô & Làm mượt'
+                    : 'Áp dụng giọng văn & Làm mượt'}
+                </span>
               </button>
               <button
                 type="button"
                 disabled={!segments.length || polishing}
                 onClick={onTranslateAll}
                 className="flex h-7 items-center gap-1 rounded-md border border-indigo-500/60 bg-indigo-600/20 px-2.5 text-[11px] font-semibold text-indigo-200 transition hover:bg-indigo-600/35 disabled:opacity-40"
-                title="Dịch lại toàn bộ từ phụ đề gốc theo cấu hình xưng hô & ngữ cảnh này"
+                title="Dịch lại toàn bộ từ phụ đề gốc theo cấu hình giọng văn & ngữ cảnh này"
               >
                 <Languages className="h-3 w-3" />
                 <span>Dịch lại toàn bộ</span>
@@ -440,7 +474,9 @@ function SubtitleEditor({
           </div>
 
           <div className="flex flex-wrap items-end gap-2.5">
-            <PronounField
+            {(project?.target_language || 'vi') === 'vi' && (
+              <>
+                <PronounField
               label="Ngôi 1 (mình)"
               value={tCfg.first_person || ''}
               options={PRONOUN_OPTIONS.first_person}
@@ -503,6 +539,8 @@ function SubtitleEditor({
                 onUpdateTranslationConfig?.({ style: 'custom', person_noun: v })
               }
             />
+              </>
+            )}
             <label className="flex min-w-[210px] flex-1 flex-col gap-0.5">
               <span className="text-[10px] font-medium text-slate-400">
                 Ngữ cảnh phim (tùy chọn)
@@ -549,32 +587,259 @@ function SubtitleEditor({
         </div>
       )}
 
-      {/* Table */}
+      {/* Table (Desktop/Tablet) & Card List (Mobile) */}
       <div className="flex-1 overflow-auto">
         {filteredSegments.length === 0 ? (
-          <div className="flex h-full items-center justify-center text-xs text-slate-500">
+          <div className="flex h-full items-center justify-center p-6 text-center text-[13px] text-slate-400">
             {segments.length === 0
-              ? 'Chưa có câu thoại. Bấm "1. Tách lời (Whisper)" ở thanh trên hoặc "+ Thêm câu".'
+              ? 'Chưa có câu thoại. Bấm "1. Tách lời" ở thanh trên hoặc "+ Thêm câu".'
               : 'Không có câu nào bị tràn thời gian.'}
           </div>
-        ) : (
-          <table className="w-full min-w-[960px] border-collapse text-left text-xs">
-            <thead className="sticky top-0 z-10 bg-slate-950/95 text-[11px] uppercase text-slate-400">
-              <tr>
-                <th className="w-9 px-2 py-2 text-center">#</th>
-                <th className="w-28 px-2 py-2">Thời gian (giây)</th>
-                <th className="w-[24%] min-w-[180px] px-2 py-2">Phụ đề gốc & Ghi chú</th>
-                <th className="w-[34%] min-w-[270px] px-2.5 py-2 text-indigo-300">
-                  Tiếng Việt (Chỉnh sửa)
-                </th>
-                <th className="w-48 px-2 py-2">Giọng / Nhân vật</th>
-                <th className="w-24 px-2 py-2">Khớp nhịp</th>
-                <th className="w-36 px-2 py-2 text-right">Thao tác</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/70">
+        ) : mobileFullWidth ? (
+            /* Mobile Responsive Card View — rendered exclusively on mobile (cuts DOM nodes >55%) */
+            <div className="space-y-3 p-3">
               {filteredSegments.map((seg) => {
-                const origIdx = segments.findIndex((x) => x.id === seg.id)
+                const origIdx = origIndexMap.get(seg.id) ?? 0
+                const isActive = seg.id === activeSegmentId
+                const slot = Math.max(0.1, seg.end - seg.start)
+                const hasTts = Boolean(seg.tts_file)
+                let rhythmBadgeClass = 'text-slate-300 bg-slate-800/80'
+                let rhythmLabel = `${slot.toFixed(1)}s`
+                if (hasTts) {
+                  rhythmLabel = `${seg.tts_duration.toFixed(1)}s / ${slot.toFixed(1)}s`
+                  if (seg.overflow) {
+                    rhythmBadgeClass = 'bg-rose-500/20 text-rose-200 border border-rose-500/40'
+                  } else if (seg.applied_tempo > 1.02) {
+                    rhythmBadgeClass = 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
+                  } else {
+                    rhythmBadgeClass = 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/40'
+                  }
+                }
+
+                return (
+                  <div
+                    key={seg.id}
+                    className={`mobile-cv-card rounded-2xl border p-3.5 space-y-2.5 ${
+                      isActive
+                        ? 'border-indigo-400/70 bg-indigo-950/45 shadow-lg'
+                        : 'border-white/10 bg-slate-900/80'
+                    }`}
+                  >
+                    {/* Card Header */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="inline-flex h-6 min-w-[26px] items-center justify-center rounded-lg bg-indigo-500/20 px-1.5 font-mono text-xs font-extrabold text-indigo-200">
+                          #{seg.index}
+                        </span>
+                        <span className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-bold ${rhythmBadgeClass}`}>
+                          {rhythmLabel}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => onPlaySegment(seg.start)}
+                          className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-800 text-slate-200 hover:bg-indigo-600"
+                          title="Phát đoạn video này"
+                        >
+                          <Play className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!seg.tts_file}
+                          onClick={() => playSegAudio(seg)}
+                          className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-800 text-violet-300 disabled:opacity-30"
+                          title="Nghe riêng giọng câu này"
+                        >
+                          <Volume2 className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={regenId === seg.id}
+                          onClick={() => handleRegenerateClick(seg)}
+                          className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-800 text-emerald-300 disabled:opacity-40"
+                          title="Tạo lại giọng riêng câu này"
+                        >
+                          {regenId === seg.id ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <RefreshCw className="h-4 w-4" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteSeg(seg.id)}
+                          className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-800/80 text-rose-400"
+                          title="Xóa câu"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Timing Row */}
+                    <div className="flex items-center gap-2 text-xs">
+                      <label className="flex flex-1 items-center gap-1.5 rounded-xl border border-white/10 bg-slate-950/80 px-2.5 py-1.5">
+                        <span className="text-[11px] font-semibold text-slate-400">Đầu</span>
+                        <input
+                          type="number"
+                          step="0.05"
+                          min="0"
+                          value={seg.start}
+                          onWheel={(e) => e.currentTarget.blur()}
+                          onChange={(e) => {
+                            const st = Math.max(0, parseFloat(e.target.value) || 0)
+                            updateSeg(seg.id, { start: st, end: Math.max(st + 0.1, seg.end) })
+                          }}
+                          className="w-full bg-transparent font-mono text-[15px] font-semibold text-slate-100 focus:outline-none"
+                        />
+                      </label>
+                      <label className="flex flex-1 items-center gap-1.5 rounded-xl border border-white/10 bg-slate-950/80 px-2.5 py-1.5">
+                        <span className="text-[11px] font-semibold text-slate-400">Cuối</span>
+                        <input
+                          type="number"
+                          step="0.05"
+                          min="0"
+                          value={seg.end}
+                          onWheel={(e) => e.currentTarget.blur()}
+                          onChange={(e) =>
+                            updateSeg(seg.id, {
+                              end: Math.max(seg.start + 0.1, parseFloat(e.target.value) || 0.2),
+                            })
+                          }
+                          className="w-full bg-transparent font-mono text-[15px] font-semibold text-slate-300 focus:outline-none"
+                        />
+                      </label>
+                    </div>
+
+                    {/* Target Dialogue Textarea (Prominent) */}
+                    <div>
+                      <div className="mb-1 text-[11px] font-bold uppercase tracking-wide text-indigo-300">
+                        {targetColTitle}
+                      </div>
+                      <textarea
+                        rows={Math.max(2, Math.min(5, Math.ceil((seg.vi_text || '').length / 34)))}
+                        value={seg.vi_text}
+                        onChange={(e) => updateSeg(seg.id, { vi_text: e.target.value })}
+                        placeholder="Nhập lời thoại lồng tiếng..."
+                        className="w-full rounded-xl border border-white/15 bg-slate-950/95 px-3 py-2 text-[16px] leading-relaxed text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                      />
+                    </div>
+
+                    {/* Source Text & Note */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-start gap-1.5">
+                        <textarea
+                          rows={1}
+                          value={seg.source_text}
+                          onChange={(e) => updateSeg(seg.id, { source_text: e.target.value })}
+                          placeholder="Phụ đề gốc..."
+                          className="flex-1 rounded-xl border border-white/10 bg-slate-950/60 px-2.5 py-1.5 text-[14px] text-slate-300 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                        />
+                        {onTranslateSegment && (
+                          <button
+                            type="button"
+                            disabled={transId === seg.id || !seg.source_text?.trim()}
+                            onClick={async () => {
+                              setTransId(seg.id)
+                              try {
+                                await onTranslateSegment(seg)
+                              } finally {
+                                setTransId('')
+                              }
+                            }}
+                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-slate-800 text-amber-300 disabled:opacity-35"
+                            title="Dịch lại câu này"
+                          >
+                            {transId === seg.id ? (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : (
+                              <Languages className="h-4 w-4" />
+                            )}
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="text"
+                        value={seg.note || ''}
+                        onChange={(e) => updateSeg(seg.id, { note: e.target.value })}
+                        placeholder="Ghi chú nhân vật / ngữ cảnh..."
+                        className="h-8 w-full rounded-xl border border-white/10 bg-slate-950/50 px-2.5 text-[14px] text-amber-200 placeholder-slate-500 focus:border-amber-500/60 focus:outline-none"
+                      />
+                    </div>
+
+                    {/* Voice & Merge Actions */}
+                    <div className="flex items-center gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => toggleGender(seg)}
+                        className={`h-9 shrink-0 rounded-xl px-3 text-xs font-extrabold transition ${
+                          seg.gender === 'male'
+                            ? 'border border-sky-500/40 bg-sky-500/20 text-sky-200'
+                            : 'border border-pink-500/40 bg-pink-500/20 text-pink-200'
+                        }`}
+                      >
+                        {seg.gender === 'male' ? 'Nam' : 'Nữ'}
+                      </button>
+                      <select
+                        value={seg.voice_preset}
+                        onChange={(e) => changePresetForSeg(seg, e.target.value)}
+                        className="h-9 min-w-0 flex-1 rounded-xl border border-white/10 bg-slate-950 px-2 text-xs font-medium text-slate-100"
+                      >
+                        {presets
+                          .filter(
+                            (p) =>
+                              (p.language || 'vi') === (project?.target_language || 'vi') ||
+                              p.id === seg.voice_preset
+                          )
+                          .map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.label}
+                            </option>
+                          ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={origIdx >= segments.length - 1}
+                        onClick={() => handleMergeBelow(origIdx)}
+                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-slate-800 text-slate-300 disabled:opacity-30"
+                        title="Gộp câu dưới"
+                      >
+                        <Merge className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleInsertAfter(origIdx)}
+                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-slate-800 text-slate-300"
+                        title="Chèn câu mới bên dưới"
+                      >
+                        <Plus className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+        ) : (
+            /* Desktop & Tablet Table View — rendered exclusively on desktop */
+            <table className="w-full min-w-[960px] border-collapse text-left text-[13px]">
+              <thead className="sticky top-0 z-10 border-b border-white/10 bg-[#090d1a]/95 text-[11px] font-bold uppercase tracking-wider text-slate-400 backdrop-blur">
+                <tr>
+                  <th className="w-10 px-2 py-2.5 text-center">#</th>
+                  <th className="w-28 px-2 py-2.5">Thời gian (giây)</th>
+                  <th className="w-[24%] min-w-[180px] px-2 py-2.5">Phụ đề gốc & Ghi chú</th>
+                  <th className="w-[35%] min-w-[280px] px-2.5 py-2.5 text-indigo-300">
+                    {targetColTitle}
+                  </th>
+                  <th className="w-48 px-2 py-2.5">Giọng / Nhân vật</th>
+                  <th className="w-24 px-2 py-2.5">Khớp nhịp</th>
+                  <th className="w-36 px-2 py-2.5 text-right">Thao tác</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.06]">
+              {filteredSegments.map((seg) => {
+                const origIdx = origIndexMap.get(seg.id) ?? 0
                 const isActive = seg.id === activeSegmentId
                 const slot = Math.max(0.1, seg.end - seg.start)
                 const hasTts = Boolean(seg.tts_file)
@@ -694,8 +959,8 @@ function SubtitleEditor({
                         rows={Math.max(2, Math.min(4, Math.ceil((seg.vi_text || '').length / 42)))}
                         value={seg.vi_text}
                         onChange={(e) => updateSeg(seg.id, { vi_text: e.target.value })}
-                        placeholder="Nhập lời thoại tiếng Việt..."
-                        className="w-full min-h-[48px] resize-y rounded-lg border border-slate-700 bg-slate-950/90 px-2.5 py-1.5 text-[13px] leading-relaxed text-slate-100 placeholder-slate-600 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500/40 focus:outline-none"
+                        placeholder="Nhập lời thoại lồng tiếng..."
+                        className="w-full min-h-[52px] resize-y rounded-xl border border-white/15 bg-slate-950/90 px-3 py-2 text-[14px] leading-relaxed text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/25 focus:outline-none"
                       />
                     </td>
 
@@ -719,11 +984,13 @@ function SubtitleEditor({
                           onChange={(e) => changePresetForSeg(seg, e.target.value)}
                           className="h-7 min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-1.5 text-[11px] text-slate-200"
                         >
-                          {presets.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.label}
-                            </option>
-                          ))}
+                          {presets
+                            .filter((p) => (p.language || 'vi') === (project?.target_language || 'vi') || p.id === seg.voice_preset)
+                            .map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.label}
+                              </option>
+                            ))}
                         </select>
 
                         <button
@@ -864,8 +1131,8 @@ function SubtitleEditor({
                   </tr>
                 )
               })}
-            </tbody>
-          </table>
+              </tbody>
+            </table>
         )}
       </div>
     </section>

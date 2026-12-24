@@ -47,6 +47,12 @@ def estimate_segment_pitch_hz(
         return None
 
     segment = audio[start_idx:end_idx]
+    # Lọc dải cơ bản & họa âm bậc 2-3 của giọng nói (68Hz - 950Hz) để loại tiếng trống trầm (<60Hz) và tiếng động chói (>1kHz)
+    if len(segment) >= 256:
+        freqs = np.fft.rfftfreq(len(segment), 1.0 / sample_rate)
+        mask = ((freqs >= 68.0) & (freqs <= 950.0)).astype(np.float32)
+        segment = np.fft.irfft(np.fft.rfft(segment) * mask, n=len(segment)).astype(np.float32)
+
     frame_len = max(256, int(0.04 * sample_rate))  # 40ms window
     hop_len = max(128, int(0.015 * sample_rate))   # 15ms hop
 
@@ -59,7 +65,7 @@ def estimate_segment_pitch_hz(
         return None
 
     global_rms = float(np.sqrt(np.mean(segment ** 2)) + 1e-9)
-    energy_floor = max(0.004, global_rms * 0.25)
+    energy_floor = max(0.0035, global_rms * 0.28)
 
     window = np.hanning(frame_len).astype(np.float32)
     f0_estimates: list[float] = []
@@ -80,13 +86,24 @@ def estimate_segment_pitch_hz(
 
         norm_acf = acf / acf[0]
         search_region = norm_acf[min_lag : max_lag + 1]
-        if len(search_region) == 0:
+        if len(search_region) < 3:
             continue
 
-        best_offset = int(np.argmax(search_region))
-        peak_val = float(search_region[best_offset])
-        if peak_val < 0.32:
+        max_peak_val = float(np.max(search_region))
+        if max_peak_val < 0.32:
             continue
+
+        # Chọn đỉnh cục bộ đầu tiên đạt >= 88% đỉnh cao nhất (McLeod first-peak rule)
+        # để chống lỗi chia đôi tần số (octave-halving: giọng Nữ 230Hz bị đoán nhầm thành 115Hz Nam).
+        local_peaks = np.where(
+            (search_region[1:-1] >= search_region[:-2])
+            & (search_region[1:-1] > search_region[2:])
+            & (search_region[1:-1] >= max(0.32, max_peak_val * 0.88))
+        )[0]
+        if len(local_peaks) > 0:
+            best_offset = int(local_peaks[0] + 1)
+        else:
+            best_offset = int(np.argmax(search_region))
 
         best_lag = min_lag + best_offset
         # Parabolic interpolation around peak for sub-sample accuracy

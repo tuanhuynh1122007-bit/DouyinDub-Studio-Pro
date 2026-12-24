@@ -8,11 +8,12 @@ DATA_DIR = BASE_DIR / "data"
 PROJECTS_DIR = DATA_DIR / "projects"
 CACHE_DIR = DATA_DIR / "cache"
 VOICE_PREVIEW_CACHE_DIR = CACHE_DIR / "voice_previews"
+TTS_SEGMENT_CACHE_DIR = CACHE_DIR / "tts_segments"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 COOKIES_FILE = DATA_DIR / "cookies.txt"
 PROJECT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
-for _d in (DATA_DIR, PROJECTS_DIR, CACHE_DIR, VOICE_PREVIEW_CACHE_DIR):
+for _d in (DATA_DIR, PROJECTS_DIR, CACHE_DIR, VOICE_PREVIEW_CACHE_DIR, TTS_SEGMENT_CACHE_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 
@@ -27,7 +28,7 @@ def get_subprocess_env() -> dict[str, str]:
 DEFAULT_SETTINGS = {
     "translation_provider": "auto",  # auto | gemini | openai | google_free
     "gemini_api_key": "",
-    "gemini_model": "gemini-2.5-flash",
+    "gemini_model": "gemini-3.5-flash-lite",
     "openai_base_url": "https://api.openai.com/v1",
     "openai_api_key": "",
     "openai_model": "gpt-4o-mini",
@@ -42,9 +43,11 @@ def load_settings() -> dict:
         save_settings(DEFAULT_SETTINGS)
         return dict(DEFAULT_SETTINGS)
     try:
-        raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8-sig"))
         merged = dict(DEFAULT_SETTINGS)
         merged.update(raw)
+        if merged.get("gemini_model") in ("", "gemini-2.5-flash", "gemini-1.5-flash"):
+            merged["gemini_model"] = "gemini-3.5-flash-lite"
         return merged
     except Exception:
         return dict(DEFAULT_SETTINGS)

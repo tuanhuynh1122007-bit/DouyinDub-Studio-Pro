@@ -1,16 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  ChevronsLeft,
+  ChevronsRight,
   Eye,
+  Maximize,
   Maximize2,
+  Minimize,
   Minimize2,
   Pause,
   Play,
+  RotateCcw,
+  RotateCw,
+  Smartphone,
   Sparkles,
   Upload,
   Volume2,
   VolumeX,
 } from 'lucide-react'
-import { mediaUrls } from '../api/client'
+import { api, mediaUrls } from '../api/client'
 import { createLiveAudioController } from '../utils/liveAudioGraph'
 import { computeSubtitleOverlayLayout } from '../utils/subtitleLayout'
 import { findActiveSegmentId } from '../utils/projectWorkflow'
@@ -21,6 +28,12 @@ function formatClock(sec) {
   const r = Math.floor(s % 60)
   const ms = Math.floor((s - Math.floor(s)) * 10)
   return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}.${ms}`
+}
+
+export function clampSeekTime(baseTime, deltaSec, duration) {
+  const maxDur = Math.max(0.1, Number(duration) || 0.1)
+  const next = (Number(baseTime) || 0) + (Number(deltaSec) || 0)
+  return Math.max(0, Math.min(maxDur, Number(next.toFixed(3))))
 }
 
 const HANDLES = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
@@ -57,7 +70,9 @@ export default function VideoCanvas({
   onActiveSegmentChange,
   canvasExpanded,
   onToggleCanvasExpand,
+  onFullscreenChange,
 }) {
+  const playerRootRef = useRef(null)
   const videoRef = useRef(null)
   const dubAudioRef = useRef(null)
   const outerBoxRef = useRef(null)
@@ -71,6 +86,27 @@ export default function VideoCanvas({
   const [currentTime, setCurrentTime] = useState(0)
   const [isPlaying, setIsPlaying] = useState(false)
 
+  // Fullscreen, Screen Rotation & Double-Tap ±10s Seek State
+  const [isFullscreen, setIsFullscreen] = useState(false)
+  const [fullscreenOrientation, setFullscreenOrientation] = useState('sensor') // 'landscape' | 'portrait' | 'sensor'
+  const [viewRotationDeg, setViewRotationDeg] = useState(0) // Explicit or fallback 0/90/180/270
+  const [hudVisible, setHudVisible] = useState(true)
+  const [seekFeedback, setSeekFeedback] = useState(null) // { side: 'left' | 'right', totalSec: number }
+
+  const isFullscreenRef = useRef(false)
+  const fallbackRotTimerRef = useRef(null)
+  const hudTimerRef = useRef(null)
+  const pointerDownRef = useRef(null)
+  const tapStateRef = useRef({
+    lastTapAt: 0,
+    lastTapSide: null,
+    singleTapTimer: null,
+    lastSeekAt: 0,
+    lastSeekSide: null,
+    streakSec: 0,
+    feedbackTimer: null,
+  })
+
   // Web Audio GainNode controller that cleanly tracks DOM element lifecycles
   const audioCtrlRef = useRef(null)
   if (!audioCtrlRef.current) {
@@ -78,9 +114,22 @@ export default function VideoCanvas({
   }
 
   useEffect(() => {
+    isFullscreenRef.current = isFullscreen
+    onFullscreenChange?.(isFullscreen)
+  }, [isFullscreen, onFullscreenChange])
+
+  useEffect(() => {
     const ctrl = audioCtrlRef.current
+    const tapState = tapStateRef.current
     return () => {
       ctrl?.dispose()
+      if (tapState.singleTapTimer) clearTimeout(tapState.singleTapTimer)
+      if (tapState.feedbackTimer) clearTimeout(tapState.feedbackTimer)
+      if (hudTimerRef.current) clearTimeout(hudTimerRef.current)
+      if (fallbackRotTimerRef.current) clearTimeout(fallbackRotTimerRef.current)
+      if (isFullscreenRef.current) {
+        api.setPlayerFullscreen?.({ fullscreen: false, orientation: 'unspecified' })
+      }
     }
   }, [])
 
@@ -106,47 +155,244 @@ export default function VideoCanvas({
     dubAudioRef.current?.pause()
   }, [previewMode])
 
-  // Track outer container size so the inner stage fills maximum space with exact aspect ratio
+  const wakeFullscreenHud = useCallback(() => {
+    setHudVisible(true)
+    if (hudTimerRef.current) {
+      clearTimeout(hudTimerRef.current)
+      hudTimerRef.current = null
+    }
+    if (isFullscreen && isPlaying) {
+      hudTimerRef.current = setTimeout(() => {
+        setHudVisible(false)
+      }, 3200)
+    }
+  }, [isFullscreen, isPlaying])
+
   useEffect(() => {
-    if (!outerBoxRef.current) return
-    const obs = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const { width, height } = entry.contentRect
-        if (width > 0 && height > 0) {
-          setContainerSize({ width, height })
+    if (!isFullscreen || !isPlaying) {
+      setHudVisible(true)
+      if (hudTimerRef.current) {
+        clearTimeout(hudTimerRef.current)
+        hudTimerRef.current = null
+      }
+      return
+    }
+    wakeFullscreenHud()
+  }, [isFullscreen, isPlaying, wakeFullscreenHud])
+
+  const scheduleOrientationFallbackCheck = useCallback((targetOrient) => {
+    if (fallbackRotTimerRef.current) {
+      clearTimeout(fallbackRotTimerRef.current)
+      fallbackRotTimerRef.current = null
+    }
+    if (targetOrient !== 'landscape') {
+      setViewRotationDeg(0)
+      return
+    }
+    // Wait 380ms for Android Activity physical rotation; if window is locked in portrait (e.g. split-screen), apply smooth 90deg CSS rotation
+    fallbackRotTimerRef.current = setTimeout(() => {
+      if (!isFullscreenRef.current) return
+      if (typeof window !== 'undefined' && window.innerWidth < window.innerHeight) {
+        setViewRotationDeg(90)
+      } else {
+        setViewRotationDeg(0)
+      }
+    }, 380)
+  }, [])
+
+  const exitFullscreen = useCallback((fromPopState = false) => {
+    if (fallbackRotTimerRef.current) {
+      clearTimeout(fallbackRotTimerRef.current)
+      fallbackRotTimerRef.current = null
+    }
+    isFullscreenRef.current = false
+    setIsFullscreen(false)
+    setFullscreenOrientation('sensor')
+    setViewRotationDeg(0)
+    setHudVisible(true)
+    api.setPlayerFullscreen?.({ fullscreen: false, orientation: 'unspecified' })
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {})
+    }
+    if (!fromPopState && window.history.state?.douyinVideoFullscreen) {
+      try {
+        window.history.back()
+      } catch {
+        // ignore
+      }
+    }
+  }, [])
+
+  const enterFullscreen = useCallback(
+    (forcedOrientation = null) => {
+      const isLandscapeVideo = (project?.width || 1080) > (project?.height || 1920)
+      const targetOrient = forcedOrientation || (isLandscapeVideo ? 'landscape' : 'portrait')
+      isFullscreenRef.current = true
+      setIsFullscreen(true)
+      setFullscreenOrientation(targetOrient)
+      setViewRotationDeg(0)
+      setHudVisible(true)
+
+      if (api.isStandalone) {
+        try {
+          if (!window.history.state?.douyinVideoFullscreen) {
+            window.history.pushState({ douyinVideoFullscreen: true }, '')
+          }
+        } catch {
+          // ignore
+        }
+        api.setPlayerFullscreen?.({
+          fullscreen: true,
+          orientation: forcedOrientation || (isLandscapeVideo ? 'landscape' : 'sensor'),
+        })
+        scheduleOrientationFallbackCheck(targetOrient)
+      } else {
+        playerRootRef.current?.requestFullscreen?.().catch(() => {})
+        api.setPlayerFullscreen?.({
+          fullscreen: true,
+          orientation: targetOrient,
+        })
+        if (forcedOrientation === 'landscape' && typeof window !== 'undefined' && window.innerWidth < window.innerHeight) {
+          setViewRotationDeg(90)
         }
       }
-    })
-    obs.observe(outerBoxRef.current)
-    return () => obs.disconnect()
-  }, [project?.id, previewMode, canvasExpanded])
+    },
+    [project?.height, project?.width, scheduleOrientationFallbackCheck]
+  )
 
-  // 60fps local currentTime sync while playing so subtitles appear and vanish immediately
+  const toggleFullscreen = useCallback(() => {
+    if (isFullscreen) {
+      exitFullscreen(false)
+    } else {
+      enterFullscreen(null)
+    }
+  }, [enterFullscreen, exitFullscreen, isFullscreen])
+
+  const handleRotateFullscreen = useCallback(() => {
+    wakeFullscreenHud()
+    if (!isFullscreen) {
+      enterFullscreen('landscape')
+      return
+    }
+    if (api.isStandalone) {
+      const isCurrentlyHorizontal =
+        fullscreenOrientation === 'landscape' ||
+        (typeof window !== 'undefined' && window.innerWidth > window.innerHeight && viewRotationDeg === 0)
+      const nextOrient = isCurrentlyHorizontal ? 'portrait' : 'landscape'
+      setFullscreenOrientation(nextOrient)
+      setViewRotationDeg(0)
+      api.setPlayerFullscreen?.({ fullscreen: true, orientation: nextOrient })
+      scheduleOrientationFallbackCheck(nextOrient)
+    } else {
+      const nextDeg = (viewRotationDeg + 90) % 360
+      setViewRotationDeg(nextDeg)
+      const nextOrient = nextDeg === 90 || nextDeg === 270 ? 'landscape' : 'portrait'
+      setFullscreenOrientation(nextOrient)
+      api.setPlayerFullscreen?.({ fullscreen: true, orientation: nextOrient })
+    }
+  }, [enterFullscreen, fullscreenOrientation, isFullscreen, scheduleOrientationFallbackCheck, viewRotationDeg, wakeFullscreenHud])
+
+  // Sync browser native fullscreen Esc exit & Android hardware Back gesture
+  useEffect(() => {
+    const onFsChange = () => {
+      if (!api.isStandalone && !document.fullscreenElement && isFullscreen) {
+        setIsFullscreen(false)
+        setViewRotationDeg(0)
+        setHudVisible(true)
+      }
+    }
+    const onPopState = () => {
+      if (isFullscreen) {
+        exitFullscreen(true)
+      }
+    }
+    document.addEventListener('fullscreenchange', onFsChange)
+    window.addEventListener('popstate', onPopState)
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange)
+      window.removeEventListener('popstate', onPopState)
+    }
+  }, [exitFullscreen, isFullscreen])
+
+  // Track outer container size & post-rotation Android viewport settles cleanly
+  useEffect(() => {
+    if (!outerBoxRef.current) return
+    const measureNow = () => {
+      if (api.isStandalone && isFullscreenRef.current && window.innerWidth > window.innerHeight) {
+        // Physical landscape succeeded -> clear any portrait fallback CSS rotation
+        setViewRotationDeg((prev) => (prev === 90 ? 0 : prev))
+        setFullscreenOrientation('landscape')
+      }
+      if (isFullscreenRef.current && typeof window !== 'undefined') {
+        const vw = window.innerWidth
+        const vh = window.innerHeight
+        if (vw > 0 && vh > 0) {
+          setContainerSize({ width: vw, height: vh })
+          return
+        }
+      }
+      if (!outerBoxRef.current) return
+      const r = outerBoxRef.current.getBoundingClientRect()
+      if (r.width > 0 && r.height > 0) {
+        setContainerSize({ width: r.width, height: r.height })
+      }
+    }
+    measureNow()
+    const t1 = setTimeout(measureNow, 80)
+    const t2 = setTimeout(measureNow, 220)
+    const t3 = setTimeout(measureNow, 420)
+    const obs = new ResizeObserver(() => measureNow())
+    obs.observe(outerBoxRef.current)
+    window.addEventListener('resize', measureNow)
+    window.addEventListener('orientationchange', measureNow)
+    return () => {
+      clearTimeout(t1)
+      clearTimeout(t2)
+      clearTimeout(t3)
+      obs.disconnect()
+      window.removeEventListener('resize', measureNow)
+      window.removeEventListener('orientationchange', measureNow)
+    }
+  }, [project?.id, previewMode, canvasExpanded, isFullscreen, fullscreenOrientation, viewRotationDeg])
+
+  // Adaptive playback clock: instant (0ms) update on subtitle boundary, ~15fps smooth clock tick in-between (saves ~85% mobile CPU/GPU)
   useEffect(() => {
     if (!isPlaying) return
     let rafId = 0
-    const tick = () => {
+    let lastEmitMs = 0
+    let lastSegId = findActiveSegmentId(project?.segments, videoRef.current?.currentTime || 0)
+    const tick = (now) => {
       const v = videoRef.current
       if (v && !v.paused) {
-        setCurrentTime(v.currentTime)
+        const t = v.currentTime
+        const segId = findActiveSegmentId(project?.segments, t)
+        if (segId !== lastSegId || now - lastEmitMs >= 66) {
+          lastSegId = segId
+          lastEmitMs = now
+          setCurrentTime(t)
+        }
       }
       rafId = requestAnimationFrame(tick)
     }
     rafId = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(rafId)
-  }, [isPlaying])
+  }, [isPlaying, project?.segments])
 
   const stageSize = useMemo(() => {
     const pw = Math.max(16, project?.width || 1080)
     const ph = Math.max(16, project?.height || 1920)
-    const availW = Math.max(120, containerSize.width - 8)
-    const availH = Math.max(120, containerSize.height - 8)
-    const scale = Math.min(availW / pw, availH / ph)
+    const pad = isFullscreen ? 0 : 8
+    const availW = Math.max(120, containerSize.width - pad)
+    const availH = Math.max(120, containerSize.height - pad)
+    const quarterTurn = viewRotationDeg === 90 || viewRotationDeg === 270
+    const scale = quarterTurn
+      ? Math.min(availW / ph, availH / pw)
+      : Math.min(availW / pw, availH / ph)
     return {
       width: Math.max(100, Math.floor(pw * scale)),
       height: Math.max(100, Math.floor(ph * scale)),
     }
-  }, [containerSize.width, containerSize.height, project?.width, project?.height])
+  }, [containerSize.width, containerSize.height, isFullscreen, project?.width, project?.height, viewRotationDeg])
 
   const ensureAudioGraph = useCallback(() => {
     audioCtrlRef.current?.ensureConnected({
@@ -234,6 +480,66 @@ export default function VideoCanvas({
     }
   }, [ensureAudioGraph, hasDubPreview, isDubSpeaking, previewMode, project?.audio_mix])
 
+  const seekByDelta = useCallback(
+    (deltaSec, explicitSide = null) => {
+      const v = videoRef.current
+      if (!v && !project) return
+      const liveTime = v ? v.currentTime : currentTime
+      const maxDur = Math.max(0.1, v?.duration || project?.duration || 10)
+      const nextT = clampSeekTime(liveTime, deltaSec, maxDur)
+
+      if (v) {
+        v.currentTime = nextT
+      }
+      if (dubAudioRef.current) {
+        dubAudioRef.current.currentTime = nextT
+      }
+      setCurrentTime(nextT)
+
+      const side = explicitSide || (deltaSec < 0 ? 'left' : 'right')
+      const now = performance.now()
+      const ts = tapStateRef.current
+      if (now - ts.lastSeekAt <= 700 && ts.lastSeekSide === side) {
+        ts.streakSec += Math.abs(deltaSec)
+      } else {
+        ts.streakSec = Math.abs(deltaSec)
+      }
+      ts.lastSeekAt = now
+      ts.lastSeekSide = side
+
+      setSeekFeedback({ side, totalSec: ts.streakSec })
+      if (ts.feedbackTimer) clearTimeout(ts.feedbackTimer)
+      ts.feedbackTimer = setTimeout(() => {
+        setSeekFeedback(null)
+        ts.streakSec = 0
+      }, 720)
+    },
+    [currentTime, project]
+  )
+
+  // Keyboard shortcuts in Fullscreen (Esc to exit, Left/Right ±10s)
+  useEffect(() => {
+    if (!isFullscreen) return
+    const onKeyDown = (e) => {
+      const tag = (e.target?.tagName || '').toLowerCase()
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        exitFullscreen(false)
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        seekByDelta(-10, 'left')
+        wakeFullscreenHud()
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        seekByDelta(10, 'right')
+        wakeFullscreenHud()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [exitFullscreen, isFullscreen, seekByDelta, wakeFullscreenHud])
+
   const seekAndPlay = useCallback(
     (startSec) => {
       const v = videoRef.current
@@ -262,11 +568,11 @@ export default function VideoCanvas({
 
   useEffect(() => {
     if (!playerApiRef) return
-    playerApiRef.current = { togglePlay, seekAndPlay }
+    playerApiRef.current = { togglePlay, seekAndPlay, seekByDelta, toggleFullscreen }
     return () => {
       playerApiRef.current = null
     }
-  }, [playerApiRef, togglePlay, seekAndPlay])
+  }, [playerApiRef, togglePlay, seekAndPlay, seekByDelta, toggleFullscreen])
 
   const handleVideoPlay = () => {
     ensureAudioGraph()
@@ -300,6 +606,69 @@ export default function VideoCanvas({
       dubAudioRef.current.currentTime = t
     }
     setCurrentTime(t)
+    wakeFullscreenHud()
+  }
+
+  const handleStagePointerDown = (e) => {
+    if (e.button && e.button !== 0) return
+    if (e.target?.closest?.('[data-no-stage-tap="true"]')) return
+    pointerDownRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      at: performance.now(),
+    }
+  }
+
+  const handleStagePointerUp = (e) => {
+    const down = pointerDownRef.current
+    pointerDownRef.current = null
+    if (!down) return
+    if (e.target?.closest?.('[data-no-stage-tap="true"]')) return
+
+    const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y)
+    const heldMs = performance.now() - down.at
+    if (moved > 18 || heldMs > 420) return
+
+    const boxEl = outerBoxRef.current
+    if (!boxEl) return
+    const rect = boxEl.getBoundingClientRect()
+    const relX = (e.clientX - rect.left) / Math.max(1, rect.width)
+    const side = relX < 0.5 ? 'left' : 'right'
+    const delta = side === 'left' ? -10 : 10
+    const now = performance.now()
+    const ts = tapStateRef.current
+
+    wakeFullscreenHud()
+
+    // Rapid tap streak continuation (-10s -> -20s -> -30s / +10s -> +20s -> +30s)
+    if (now - ts.lastSeekAt <= 650 && ts.lastSeekSide === side) {
+      if (ts.singleTapTimer) {
+        clearTimeout(ts.singleTapTimer)
+        ts.singleTapTimer = null
+      }
+      seekByDelta(delta, side)
+      return
+    }
+
+    // Double-tap on left half (-10s) or right half (+10s)
+    if (now - ts.lastTapAt <= 300 && ts.lastTapSide === side) {
+      if (ts.singleTapTimer) {
+        clearTimeout(ts.singleTapTimer)
+        ts.singleTapTimer = null
+      }
+      ts.lastTapAt = 0
+      seekByDelta(delta, side)
+      return
+    }
+
+    // First tap: wait briefly for possible 2nd tap before toggling Play/Pause
+    ts.lastTapAt = now
+    ts.lastTapSide = side
+    if (ts.singleTapTimer) clearTimeout(ts.singleTapTimer)
+    ts.singleTapTimer = setTimeout(() => {
+      ts.singleTapTimer = null
+      togglePlay()
+    }, 235)
   }
 
   useEffect(() => {
@@ -394,32 +763,43 @@ export default function VideoCanvas({
           const f = e.dataTransfer.files?.[0]
           if (f) onUploadFile(f)
         }}
-        className={`flex flex-1 flex-col items-center justify-center rounded-xl border-2 border-dashed p-6 text-center transition ${
+        className={`studio-glass flex flex-1 flex-col items-center justify-center rounded-2xl border-2 border-dashed p-6 text-center transition ${
           dragOverUpload
-            ? 'border-indigo-400 bg-indigo-950/30'
-            : 'border-slate-800 bg-slate-900/40'
+            ? 'border-indigo-400 bg-indigo-950/35'
+            : 'border-white/10'
         }`}
       >
-        <div className="mb-3 rounded-2xl bg-indigo-600/15 p-4 text-indigo-400">
-          <Sparkles className="h-8 w-8" />
+        <div className="mb-3.5 rounded-2xl bg-gradient-to-br from-indigo-500/20 to-violet-500/20 p-4 text-indigo-300 ring-1 ring-indigo-400/30">
+          <Sparkles className="h-9 w-9" />
         </div>
-        <h3 className="text-sm font-bold text-slate-100">Chào mừng đến với DouyinDub Studio Pro</h3>
-        <p className="mt-1.5 max-w-sm text-xs text-slate-400">
-          Dán link Douyin không logo ở thanh trên hoặc kéo thả trực tiếp file MP4 / MOV / MKV vào đây để bắt đầu.
+        <h3 className="text-base font-extrabold text-slate-100">Chào mừng đến với DouyinDub Studio Pro</h3>
+        <p className="mt-1.5 max-w-md text-[13px] leading-relaxed text-slate-400">
+          Dán link Douyin không logo ở thanh trên hoặc chọn trực tiếp file MP4 / MOV / MKV từ máy tính hoặc điện thoại để bắt đầu.
         </p>
-        <label className="mt-4 inline-flex cursor-pointer items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500">
-          <Upload className="h-4 w-4" />
-          <span>Chọn video từ máy</span>
-          <input
-            type="file"
-            accept="video/mp4,video/quicktime,video/x-matroska,.mp4,.mov,.mkv"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0]
-              if (f) onUploadFile(f)
-            }}
-          />
-        </label>
+        {api.isStandalone ? (
+          <button
+            type="button"
+            onClick={() => onUploadFile(null)}
+            className="mt-5 inline-flex cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-5 py-2.5 text-[13px] font-bold text-white shadow-lg shadow-indigo-600/25 transition hover:from-indigo-500 hover:to-violet-500"
+          >
+            <Upload className="h-4 w-4" />
+            <span>Chọn video từ thiết bị</span>
+          </button>
+        ) : (
+          <label className="mt-5 inline-flex cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-5 py-2.5 text-[13px] font-bold text-white shadow-lg shadow-indigo-600/25 transition hover:from-indigo-500 hover:to-violet-500">
+            <Upload className="h-4 w-4" />
+            <span>Chọn video từ thiết bị</span>
+            <input
+              type="file"
+              accept="video/mp4,video/quicktime,video/x-matroska,.mp4,.mov,.mkv"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0]
+                if (f) onUploadFile(f)
+              }}
+            />
+          </label>
+        )}
       </div>
     )
   }
@@ -438,42 +818,64 @@ export default function VideoCanvas({
   const { posX, posY } = subLayout
 
   const activeText = (activeSegment?.vi_text || activeSegment?.source_text || '').trim()
-  const displaySubText = activeText || (showSubtitleGuide ? 'Phụ đề mẫu (Kéo để đặt vị trí)' : '')
+  const displaySubText = activeText || (!isFullscreen && showSubtitleGuide ? 'Phụ đề mẫu (Kéo để đặt vị trí)' : '')
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col rounded-xl border border-slate-800 bg-slate-900/70 p-2">
+    <div
+      ref={playerRootRef}
+      onMouseMove={isFullscreen ? wakeFullscreenHud : undefined}
+      className={
+        isFullscreen
+          ? 'fixed inset-0 z-[200] flex h-[100dvh] w-[100dvw] flex-col bg-black select-none'
+          : 'studio-glass flex min-h-0 flex-1 flex-col rounded-2xl p-2 sm:p-3'
+      }
+    >
       {/* Top Info Bar */}
-      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-        <div className="flex items-center gap-2">
-          <span className="rounded bg-slate-800 px-2 py-0.5 font-mono font-semibold text-indigo-300">
+      <div
+        data-no-stage-tap="true"
+        className={
+          isFullscreen
+            ? `fs-safe-top absolute top-0 right-0 left-0 z-40 flex flex-wrap items-center justify-between gap-2 bg-gradient-to-b from-black/85 via-black/45 to-transparent pb-6 text-xs transition-opacity duration-300 ${
+                hudVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+              }`
+            : 'mb-1.5 sm:mb-2 flex flex-wrap items-center justify-between gap-1.5 text-xs'
+        }
+      >
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          {isFullscreen && (
+            <span className="max-w-[200px] truncate text-[13px] font-bold text-white sm:max-w-sm">
+              {project.title}
+            </span>
+          )}
+          <span className="rounded-lg border border-white/10 bg-slate-900/90 px-2.5 py-1 font-mono text-xs font-bold text-indigo-300">
             {project.width}×{project.height} · {project.fps} FPS
           </span>
           {previewMode === 'live' && hasDubPreview && (
-            <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-emerald-300">
-              <Volume2 className="h-3 w-3" /> Live Mix
-              {project.audio_mix?.auto_ducking && isDubSpeaking ? ' (Đang Ducking)' : ''}
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-300">
+              <Volume2 className="h-3.5 w-3.5" /> Live Mix
+              {project.audio_mix?.auto_ducking && isDubSpeaking ? ' · Ducking' : ''}
             </span>
           )}
           {previewMode === 'live' && !project.has_audio && (
-            <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-2 py-0.5 text-amber-300">
-              <VolumeX className="h-3 w-3" /> Video gốc không có tiếng
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/15 px-2.5 py-1 font-semibold text-amber-300">
+              <VolumeX className="h-3.5 w-3.5" /> Video gốc không tiếng
             </span>
           )}
         </div>
 
         <div className="flex items-center gap-1.5">
           {hasOutput && (
-            <div className="flex overflow-hidden rounded-lg border border-slate-700 bg-slate-950 p-0.5">
+            <div className="flex overflow-hidden rounded-xl border border-white/10 bg-slate-950/90 p-0.5">
               <button
                 type="button"
                 onClick={() => setPreviewMode('live')}
-                className={`rounded px-2 py-0.5 text-[11px] font-semibold transition ${
+                className={`rounded-lg px-2.5 py-1 text-xs font-bold transition ${
                   previewMode === 'live'
-                    ? 'bg-indigo-600 text-white'
+                    ? 'bg-indigo-600 text-white shadow'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
-                Xem Live Mix
+                Live Mix
               </button>
               <button
                 type="button"
@@ -481,51 +883,107 @@ export default function VideoCanvas({
                   dubAudioRef.current?.pause()
                   setPreviewMode('output')
                 }}
-                className={`flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-semibold transition ${
+                className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold transition ${
                   previewMode === 'output'
-                    ? 'bg-emerald-600 text-white'
+                    ? 'bg-emerald-600 text-white shadow'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
-                <Eye className="h-3 w-3" /> Thành phẩm MP4
+                <Eye className="h-3.5 w-3.5" /> Thành phẩm
               </button>
             </div>
           )}
 
+          {!isFullscreen && (
+            <button
+              type="button"
+              onClick={onToggleCanvasExpand}
+              className="hidden lg:flex items-center gap-1.5 rounded-xl border border-white/10 bg-slate-800/90 px-2.5 py-1 text-xs font-semibold text-slate-200 transition hover:bg-slate-700"
+              title={canvasExpanded ? 'Thu gọn khung video' : 'Mở rộng khung chỉnh sửa'}
+            >
+              {canvasExpanded ? (
+                <Minimize2 className="h-3.5 w-3.5 text-indigo-400" />
+              ) : (
+                <Maximize2 className="h-3.5 w-3.5 text-indigo-400" />
+              )}
+              <span>{canvasExpanded ? 'Thu gọn' : 'Mở rộng'}</span>
+            </button>
+          )}
+
           <button
             type="button"
-            onClick={onToggleCanvasExpand}
-            className="flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
-            title={canvasExpanded ? 'Thu gọn khung video' : 'Phóng to khung xem video'}
+            onClick={handleRotateFullscreen}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-bold transition ${
+              isFullscreen
+                ? 'border-indigo-400/40 bg-indigo-600/85 text-white shadow-lg backdrop-blur-md hover:bg-indigo-500'
+                : 'border-white/15 bg-slate-800/90 text-slate-200 hover:border-indigo-400/50 hover:bg-slate-700'
+            }`}
+            title="Xoay ngang / dọc màn hình xem video"
           >
-            {canvasExpanded ? (
-              <Minimize2 className="h-3 w-3 text-indigo-400" />
+            <Smartphone
+              className={`h-3.5 w-3.5 text-indigo-300 transition-transform duration-300 ${
+                isFullscreen && fullscreenOrientation === 'landscape' ? 'rotate-90 text-white' : 'rotate-90'
+              }`}
+            />
+            <span>
+              {isFullscreen
+                ? fullscreenOrientation === 'landscape'
+                  ? 'Xoay dọc'
+                  : 'Xoay ngang'
+                : 'Xoay ngang'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleFullscreen}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-bold transition ${
+              isFullscreen
+                ? 'border-white/20 bg-slate-900/90 text-white hover:bg-slate-800'
+                : 'border-indigo-500/35 bg-indigo-600/20 text-indigo-200 hover:bg-indigo-600/35'
+            }`}
+            title={isFullscreen ? 'Thoát toàn màn hình (Esc)' : 'Phóng to toàn màn hình'}
+          >
+            {isFullscreen ? (
+              <>
+                <Minimize className="h-3.5 w-3.5 text-rose-300" />
+                <span>Thoát Full</span>
+              </>
             ) : (
-              <Maximize2 className="h-3 w-3 text-indigo-400" />
+              <>
+                <Maximize className="h-3.5 w-3.5 text-indigo-300" />
+                <span className="hidden sm:inline">Full màn hình</span>
+                <span className="sm:hidden">Full</span>
+              </>
             )}
-            <span>{canvasExpanded ? 'Thu gọn' : 'Phóng to video'}</span>
           </button>
         </div>
       </div>
 
-      {/* Video Stage fitted to exact pixel aspect ratio */}
+      {/* Video Stage fitted to exact pixel aspect ratio (Double-tap Left = -10s, Right = +10s) */}
       <div
         ref={outerBoxRef}
-        className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-lg bg-black/90"
+        onPointerDown={handleStagePointerDown}
+        onPointerUp={handleStagePointerUp}
+        className={`relative flex flex-1 items-center justify-center overflow-hidden bg-black/95 ${
+          isFullscreen
+            ? 'min-h-0 w-full'
+            : 'min-h-[120px] sm:min-h-[190px] rounded-xl border border-white/[0.06]'
+        }`}
       >
         <div
           ref={stageRef}
-          className="relative overflow-hidden rounded shadow-2xl"
+          className="relative overflow-hidden rounded shadow-2xl transition-transform duration-200"
           style={{
             width: `${stageSize.width}px`,
             height: `${stageSize.height}px`,
+            transform: viewRotationDeg ? `rotate(${viewRotationDeg}deg)` : undefined,
           }}
         >
           <video
             ref={videoRef}
             src={videoSrc}
             playsInline
-            onClick={togglePlay}
             onPlay={handleVideoPlay}
             onPause={handleVideoPause}
             onEnded={() => {
@@ -559,7 +1017,7 @@ export default function VideoCanvas({
             />
           )}
 
-          {/* Interactive Blur Boxes (Live Mode Only) */}
+          {/* Interactive Blur Boxes (Live Mode Only — clean borderless blur while watching Fullscreen) */}
           {previewMode === 'live' &&
             (project.blur_boxes || []).map((box) => {
               if (!box.enabled) return null
@@ -587,9 +1045,20 @@ export default function VideoCanvas({
                 boxStyle.opacity = box.opacity ?? 0.85
               }
 
+              if (isFullscreen) {
+                return (
+                  <div
+                    key={box.id}
+                    style={boxStyle}
+                    className="pointer-events-none absolute z-10 select-none"
+                  />
+                )
+              }
+
               return (
                 <div
                   key={box.id}
+                  data-no-stage-tap="true"
                   style={boxStyle}
                   onPointerDown={(e) => {
                     e.stopPropagation()
@@ -601,29 +1070,30 @@ export default function VideoCanvas({
                       origBox: { ...box },
                     })
                   }}
-                  className={`absolute z-10 select-none cursor-move transition-shadow ${
+                  className={`absolute z-10 touch-none select-none cursor-move transition-shadow ${
                     isSel
                       ? 'ring-2 ring-amber-400 shadow-lg'
                       : 'ring-1 ring-white/40 hover:ring-indigo-400'
                   }`}
                 >
-                  <span className="pointer-events-none absolute -top-5 left-0 whitespace-nowrap rounded bg-amber-500/90 px-1.5 py-0.5 text-[9px] font-bold text-slate-950">
+                  <span className="pointer-events-none absolute -top-5 left-0 whitespace-nowrap rounded bg-amber-500/95 px-1.5 py-0.5 text-[10px] font-bold text-slate-950">
                     {box.name}
                   </span>
                   {HANDLES.map((h) => {
                     const pos = {
-                      nw: '-top-1.5 -left-1.5',
-                      n: '-top-1.5 left-1/2 -translate-x-1/2',
-                      ne: '-top-1.5 -right-1.5',
-                      e: 'top-1/2 -right-1.5 -translate-y-1/2',
-                      se: '-bottom-1.5 -right-1.5',
-                      s: '-bottom-1.5 left-1/2 -translate-x-1/2',
-                      sw: '-bottom-1.5 -left-1.5',
-                      w: 'top-1/2 -left-1.5 -translate-y-1/2',
+                      nw: '-top-2 -left-2 lg:-top-1.5 lg:-left-1.5',
+                      n: '-top-2 left-1/2 -translate-x-1/2 lg:-top-1.5',
+                      ne: '-top-2 -right-2 lg:-top-1.5 lg:-right-1.5',
+                      e: 'top-1/2 -right-2 -translate-y-1/2 lg:-right-1.5',
+                      se: '-bottom-2 -right-2 lg:-bottom-1.5 lg:-right-1.5',
+                      s: '-bottom-2 left-1/2 -translate-x-1/2 lg:-bottom-1.5',
+                      sw: '-bottom-2 -left-2 lg:-bottom-1.5 lg:-left-1.5',
+                      w: 'top-1/2 -left-2 -translate-y-1/2 lg:-left-1.5',
                     }[h]
                     return (
                       <div
                         key={h}
+                        data-no-stage-tap="true"
                         onPointerDown={(e) => {
                           e.stopPropagation()
                           onSelectBox(box.id)
@@ -635,7 +1105,7 @@ export default function VideoCanvas({
                           })
                         }}
                         style={{ cursor: handleCursor(h) }}
-                        className={`absolute h-2.5 w-2.5 rounded-full border border-slate-950 bg-amber-300 ${pos}`}
+                        className={`absolute h-4 w-4 touch-none rounded-full border border-slate-950 bg-amber-300 shadow lg:h-3 lg:w-3 ${pos}`}
                       />
                     )
                   })}
@@ -643,11 +1113,12 @@ export default function VideoCanvas({
               )
             })}
 
-          {/* Live Draggable Subtitle Overlay */}
+          {/* Live Subtitle Overlay */}
           {previewMode === 'live' && subStyle.enabled && displaySubText && (
             <div
+              data-no-stage-tap={isFullscreen ? undefined : 'true'}
               onPointerDown={(e) => {
-                if (!onUpdateSubtitleStyle) return
+                if (isFullscreen || !onUpdateSubtitleStyle) return
                 e.stopPropagation()
                 setSubDragState({
                   startX: e.clientX,
@@ -657,14 +1128,18 @@ export default function VideoCanvas({
                 })
               }}
               style={subLayout.style}
-              title="Kéo trực tiếp để chỉnh vị trí phụ đề"
-              className={`absolute z-20 cursor-move select-none rounded px-1.5 py-0.5 transition-shadow ${
-                subDragState || showSubtitleGuide
-                  ? 'ring-1 ring-dashed ring-sky-400/90 bg-sky-500/5'
-                  : 'hover:ring-1 hover:ring-dashed hover:ring-sky-400/70'
+              title={isFullscreen ? undefined : 'Kéo trực tiếp để chỉnh vị trí phụ đề'}
+              className={`absolute z-20 select-none rounded px-1.5 py-0.5 transition-shadow ${
+                isFullscreen
+                  ? 'pointer-events-none'
+                  : `touch-none cursor-move ${
+                      subDragState || showSubtitleGuide
+                        ? 'ring-1 ring-dashed ring-sky-400/90 bg-sky-500/5'
+                        : 'hover:ring-1 hover:ring-dashed hover:ring-sky-400/70'
+                    }`
               }`}
             >
-              {(subDragState || showSubtitleGuide) && (
+              {!isFullscreen && (subDragState || showSubtitleGuide) && (
                 <span className="pointer-events-none absolute -top-5 left-1/2 -translate-x-1/2 whitespace-nowrap rounded bg-sky-500/90 px-1.5 py-0.5 text-[9px] font-bold text-slate-950">
                   X: {Math.round(posX * 100)}% · Y: {Math.round(posY * 100)}%
                 </span>
@@ -690,20 +1165,78 @@ export default function VideoCanvas({
             </div>
           )}
         </div>
+
+        {/* Double-Tap ±10s Seek Ripple Feedback Overlay */}
+        {seekFeedback && (
+          <div
+            className={`pointer-events-none absolute top-1/2 z-30 flex -translate-y-1/2 flex-col items-center justify-center rounded-2xl border border-white/20 bg-black/70 px-5 py-3.5 text-white shadow-2xl backdrop-blur-md ${
+              seekFeedback.side === 'left'
+                ? 'left-4 sm:left-10'
+                : 'right-4 sm:right-10'
+            }`}
+          >
+            {seekFeedback.side === 'left' ? (
+              <ChevronsLeft className="h-7 w-7 animate-pulse text-indigo-300" />
+            ) : (
+              <ChevronsRight className="h-7 w-7 animate-pulse text-indigo-300" />
+            )}
+            <span className="mt-1 font-mono text-xs font-extrabold tracking-wide text-white">
+              {seekFeedback.side === 'left'
+                ? `-${seekFeedback.totalSec} giây`
+                : `+${seekFeedback.totalSec} giây`}
+            </span>
+          </div>
+        )}
       </div>
 
-      {/* Transport Scrubber */}
-      <div className="mt-1.5 flex items-center gap-2.5">
+      {/* Transport Scrubber + Quick ±10s & Fullscreen Controls */}
+      <div
+        data-no-stage-tap="true"
+        className={
+          isFullscreen
+            ? `fs-safe-bottom absolute right-0 bottom-0 left-0 z-40 flex items-center gap-2 bg-gradient-to-t from-black/90 via-black/55 to-transparent pt-6 transition-opacity duration-300 sm:gap-3 ${
+                hudVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+              }`
+            : 'mt-2 flex items-center gap-2 sm:mt-2.5 sm:gap-2.5'
+        }
+      >
         <button
           type="button"
-          onClick={togglePlay}
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white hover:bg-indigo-500"
+          onClick={() => {
+            seekByDelta(-10, 'left')
+            wakeFullscreenHud()
+          }}
+          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-slate-900/90 text-slate-200 transition hover:border-indigo-400/40 hover:bg-slate-800 hover:text-white"
+          title="Tua lùi 10 giây (Đúp bên trái màn hình)"
+        >
+          <RotateCcw className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            togglePlay()
+            wakeFullscreenHud()
+          }}
+          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white shadow-md shadow-indigo-600/25 transition hover:from-indigo-500 hover:to-violet-500"
           title="Phát / Tạm dừng (Space)"
         >
           {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
         </button>
 
-        <span className="w-12 text-right font-mono text-[11px] text-slate-300">
+        <button
+          type="button"
+          onClick={() => {
+            seekByDelta(10, 'right')
+            wakeFullscreenHud()
+          }}
+          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-slate-900/90 text-slate-200 transition hover:border-indigo-400/40 hover:bg-slate-800 hover:text-white"
+          title="Tua tới 10 giây (Đúp bên phải màn hình)"
+        >
+          <RotateCw className="h-4 w-4" />
+        </button>
+
+        <span className="w-13 shrink-0 text-right font-mono text-[11px] font-semibold text-slate-200 sm:w-14 sm:text-xs">
           {formatClock(currentTime)}
         </span>
 
@@ -714,12 +1247,36 @@ export default function VideoCanvas({
           step={0.02}
           value={Math.min(currentTime, project.duration || 10)}
           onChange={(e) => handleSeek(e.target.value)}
-          className="h-1.5 flex-1 cursor-pointer accent-indigo-500"
+          className="h-2 min-w-[60px] flex-1 cursor-pointer accent-indigo-500"
         />
 
-        <span className="w-12 font-mono text-[11px] text-slate-500">
+        <span className="w-13 shrink-0 font-mono text-[11px] text-slate-400 sm:w-14 sm:text-xs">
           {formatClock(project.duration)}
         </span>
+
+        {isFullscreen && (
+          <button
+            type="button"
+            onClick={handleRotateFullscreen}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-indigo-400/40 bg-indigo-600/80 text-white transition hover:bg-indigo-500"
+            title="Xoay ngang / dọc màn hình"
+          >
+            <Smartphone
+              className={`h-4 w-4 transition-transform duration-300 ${
+                fullscreenOrientation === 'landscape' ? 'rotate-90' : ''
+              }`}
+            />
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={toggleFullscreen}
+          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-slate-900/90 text-indigo-300 transition hover:border-indigo-400/50 hover:bg-slate-800 hover:text-white"
+          title={isFullscreen ? 'Thu nhỏ màn hình' : 'Phóng to toàn màn hình & xoay xem video'}
+        >
+          {isFullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
+        </button>
       </div>
     </div>
   )

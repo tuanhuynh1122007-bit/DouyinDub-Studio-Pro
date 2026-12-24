@@ -157,6 +157,8 @@ def _run_yt_dlp(url: str, output_mp4: Path, log: Callable[[str], None]) -> tuple
         "-m",
         "yt_dlp",
         "--no-playlist",
+        "--concurrent-fragments",
+        "4",
         "-f",
         "bestvideo+bestaudio/best",
         "--merge-output-format",

@@ -1,10 +1,14 @@
-import React, { useRef, useState } from 'react'
+import React, { useMemo, useRef, useState } from 'react'
 import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
   FolderOpen,
   Languages,
   Loader2,
   Mic,
+  PlusCircle,
   Settings,
   Sparkles,
   Upload,
@@ -12,8 +16,8 @@ import {
   Volume2,
   Wand2,
 } from 'lucide-react'
-import { mediaUrls } from '../api/client'
-import { TRANSLATION_STYLE_PRESETS } from '../constants/translationStyles'
+import { api, mediaUrls } from '../api/client'
+import { getStylePresetsForTarget, TARGET_LANGUAGES } from '../constants/translationStyles'
 
 function TopBar({
   project,
@@ -28,6 +32,7 @@ function TopBar({
   onUploadFile,
   onTranscribe,
   onTranslate,
+  onChangeTargetLanguage,
   onChangeTranslationStyle,
   onGenerateTts,
   onRender,
@@ -35,13 +40,36 @@ function TopBar({
   onOpenSettings,
 }) {
   const [urlInput, setUrlInput] = useState('')
+  const [mobileImportOpen, setMobileImportOpen] = useState(false)
   const fileInputRef = useRef(null)
   const isBusy = Boolean(jobState && (jobState.status === 'queued' || jobState.status === 'running'))
+
+  const stepStats = useMemo(() => {
+    const segs = project?.segments || []
+    const total = segs.length
+    const translated = segs.filter((s) => (s.vi_text || '').trim().length > 0).length
+    const hasDub = Boolean(project?.dub_preview_file)
+    const hasOut = Boolean(project?.output_video_file)
+    return { total, translated, hasDub, hasOut }
+  }, [project?.segments, project?.dub_preview_file, project?.output_video_file])
+
+  const activeJobType = isBusy ? jobState?.type || '' : ''
 
   const handleImportSubmit = (e) => {
     e.preventDefault()
     if (!urlInput.trim() || isBusy) return
     onImportUrl(urlInput.trim())
+    setMobileImportOpen(false)
+  }
+
+  const triggerLocalVideoPick = () => {
+    if (isBusy) return
+    if (api.isStandalone) {
+      setMobileImportOpen(false)
+      onUploadFile(null)
+    } else {
+      fileInputRef.current?.click()
+    }
   }
 
   const handleFileChange = (e) => {
@@ -49,38 +77,63 @@ function TopBar({
     if (file) {
       onUploadFile(file)
       e.target.value = ''
+      setMobileImportOpen(false)
     }
   }
 
+  const targetLangObj =
+    TARGET_LANGUAGES.find((t) => t.id === (project?.target_language || 'vi')) || TARGET_LANGUAGES[0]
+
   return (
-    <header className="border-b border-slate-800 bg-slate-900/95 px-3 py-2.5 shadow-lg">
+    <header className="relative z-30 border-b border-white/10 bg-[#090d1a]/90 px-3 py-2.5 shadow-xl backdrop-blur-xl sm:px-4">
+      {/* Row 1: Brand + Import Bar (Desktop always visible; Mobile collapsible when project exists) + Actions */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
-        {/* Brand + Import URL / File */}
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
-          <div className="flex shrink-0 items-center gap-2 rounded-lg bg-gradient-to-br from-indigo-600 to-violet-600 px-2.5 py-1.5 shadow">
+          {/* Brand Mark */}
+          <div className="flex shrink-0 items-center gap-2.5 rounded-xl bg-gradient-to-br from-indigo-600 via-indigo-500 to-violet-600 px-3 py-2 shadow-lg shadow-indigo-500/20 ring-1 ring-white/15">
             <Sparkles className="h-4 w-4 text-white" />
             <div className="leading-none">
-              <div className="text-xs font-extrabold tracking-tight text-white">DouyinDub</div>
-              <div className="text-[10px] font-medium text-indigo-100">Studio Pro</div>
+              <div className="text-[13px] font-extrabold tracking-tight text-white">DouyinDub</div>
+              <div className="mt-0.5 text-[10px] font-semibold text-indigo-100/90">Studio Pro</div>
             </div>
           </div>
 
-          <form onSubmit={handleImportSubmit} className="flex min-w-[260px] flex-1 max-w-2xl items-center gap-1.5">
+          {/* Mobile compact import toggle when a project is already open */}
+          {project && (
+            <button
+              type="button"
+              onClick={() => setMobileImportOpen((v) => !v)}
+              className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/10 bg-slate-900/90 px-3 text-xs font-semibold text-indigo-200 transition hover:bg-slate-800 md:hidden"
+            >
+              <PlusCircle className="h-3.5 w-3.5 text-indigo-400" />
+              <span>Nhập video mới</span>
+              {mobileImportOpen ? (
+                <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+              )}
+            </button>
+          )}
+
+          {/* Desktop URL & File Import */}
+          <form
+            onSubmit={handleImportSubmit}
+            className="hidden min-w-[220px] max-w-2xl flex-1 items-center gap-2 md:flex"
+          >
             <input
               type="text"
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
               placeholder="Dán link hoặc đoạn share Douyin (vd: 5.89 复制打开抖音... https://v.douyin.com/...)"
-              className="h-9 flex-1 rounded-lg border border-slate-700 bg-slate-950/80 px-3 text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+              className="h-10 flex-1 rounded-xl border border-white/10 bg-slate-950/85 px-3.5 text-[13px] text-slate-100 placeholder-slate-500 shadow-inner transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
             />
             <button
               type="submit"
               disabled={!urlInput.trim() || isBusy}
-              className="flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-45"
+              className="flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-3.5 text-[13px] font-bold text-white shadow-md shadow-indigo-600/20 transition hover:from-indigo-500 hover:to-violet-500 disabled:cursor-not-allowed disabled:opacity-45"
             >
-              <Download className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Tải Douyin không logo</span>
-              <span className="sm:hidden">Tải link</span>
+              <Download className="h-4 w-4" />
+              <span>Tải không logo</span>
             </button>
           </form>
 
@@ -94,25 +147,31 @@ function TopBar({
           <button
             type="button"
             disabled={isBusy}
-            onClick={() => fileInputRef.current?.click()}
-            className="flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 text-xs font-semibold text-slate-200 transition hover:border-slate-500 hover:bg-slate-700 disabled:opacity-45"
+            onClick={triggerLocalVideoPick}
+            className="hidden h-10 shrink-0 items-center gap-1.5 rounded-xl border border-white/10 bg-slate-800/85 px-3.5 text-[13px] font-semibold text-slate-100 transition hover:border-emerald-400/50 hover:bg-slate-800 disabled:opacity-45 md:flex"
           >
-            <Upload className="h-3.5 w-3.5 text-emerald-400" />
+            <Upload className="h-4 w-4 text-emerald-400" />
             <span>Tải MP4 từ máy</span>
           </button>
         </div>
 
-        {/* Status & Settings */}
+        {/* Right Status, Mobile Connect & Settings */}
         <div className="flex shrink-0 items-center gap-2">
           {health && (
-            <div className="hidden xl:flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-[11px] text-slate-400">
-              <span className={`h-2 w-2 rounded-full ${health.ffmpeg ? 'bg-emerald-400' : 'bg-rose-500'}`} />
-              <span>FFmpeg</span>
-              <span className="text-slate-700">|</span>
-              <span className="font-medium text-indigo-300">{(health.whisper_device || 'cpu').toUpperCase()}</span>
-              <span className="text-slate-700">|</span>
-              <span className={health.cookies_present ? 'text-emerald-400' : 'text-amber-400'}>
-                {health.cookies_present ? 'Cookies OK' : 'Chưa có Cookies'}
+            <div className="hidden 2xl:flex items-center gap-2 rounded-xl border border-white/10 bg-slate-950/75 px-3 py-2 text-xs text-slate-400">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  health.ffmpeg ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-rose-500'
+                }`}
+              />
+              <span className="font-medium text-slate-300">FFmpeg</span>
+              <span className="text-slate-700">·</span>
+              <span className="font-bold text-indigo-300">
+                {(health.whisper_device || 'cpu').toUpperCase()}
+              </span>
+              <span className="text-slate-700">·</span>
+              <span className={health.cookies_present ? 'text-emerald-400' : 'text-amber-300'}>
+                {health.cookies_present ? 'Cookies OK' : 'Chưa nạp Cookies'}
               </span>
             </div>
           )}
@@ -120,7 +179,7 @@ function TopBar({
           <button
             type="button"
             onClick={onOpenSettings}
-            className="flex h-9 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-2.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
+            className="flex h-9 sm:h-10 items-center gap-1.5 rounded-xl border border-white/10 bg-slate-800/85 px-3 text-xs sm:text-[13px] font-semibold text-slate-200 transition hover:bg-slate-700"
             title="Cài đặt API Key, Cookies Douyin & Whisper"
           >
             <Settings className="h-4 w-4 text-slate-300" />
@@ -129,138 +188,273 @@ function TopBar({
         </div>
       </div>
 
-      {/* Pipeline 4 steps bar + Progress */}
-      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <div className="flex items-center overflow-hidden rounded-lg border border-slate-700 bg-slate-950">
-            <select
-              value={sourceLang}
-              onChange={(e) => setSourceLang(e.target.value)}
-              disabled={isBusy}
-              className="h-8 bg-slate-900 px-2 text-xs font-medium text-slate-300 focus:outline-none border-r border-slate-800"
-              title="Ngôn ngữ gốc trong video"
-            >
-              <option value="zh">Trung (zh)</option>
-              <option value="en">Anh (en)</option>
-              <option value="ja">Nhật (ja)</option>
-              <option value="ko">Hàn (ko)</option>
-              <option value="auto">Tự động</option>
-            </select>
-            <select
-              value={extractMode}
-              onChange={(e) => setExtractMode(e.target.value)}
-              disabled={isBusy}
-              className="h-8 bg-slate-900 px-2 text-xs font-medium text-amber-300 focus:outline-none border-r border-slate-800"
-              title="Chọn nguồn tách câu thoại"
-            >
-              <option value="auto_ocr">Ưu tiên Phụ đề có sẵn (OCR)</option>
-              <option value="ocr_only">Chỉ đọc Phụ đề trên hình</option>
-              <option value="whisper_only">Chỉ nghe giọng (Whisper)</option>
-            </select>
+      {/* Mobile Expandable URL / File Import Drawer */}
+      {(!project || mobileImportOpen) && (
+        <div className="mt-2.5 flex flex-col gap-2 rounded-xl border border-white/10 bg-slate-950/80 p-2.5 md:hidden">
+          <form onSubmit={handleImportSubmit} className="flex items-center gap-2">
+            <input
+              type="text"
+              value={urlInput}
+              onChange={(e) => setUrlInput(e.target.value)}
+              placeholder="Dán link hoặc đoạn share Douyin..."
+              className="h-10 min-w-0 flex-1 rounded-xl border border-white/10 bg-slate-900 px-3 text-[16px] text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+            />
             <button
-              type="button"
-              disabled={!project || isBusy}
-              onClick={onTranscribe}
-              className="flex h-8 items-center gap-1.5 bg-slate-800 px-2.5 text-xs font-semibold text-slate-100 transition hover:bg-indigo-600 disabled:cursor-not-allowed disabled:opacity-40"
+              type="submit"
+              disabled={!urlInput.trim() || isBusy}
+              className="flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 text-xs font-bold text-white disabled:opacity-45"
             >
-              <Mic className="h-3.5 w-3.5 text-sky-400" />
-              <span>1. Tách lời / Phụ đề</span>
+              <Download className="h-4 w-4" />
+              <span>Tải link</span>
             </button>
-          </div>
-
-          <span className="text-slate-600">→</span>
-
-          <div className="flex items-center overflow-hidden rounded-lg border border-slate-700 bg-slate-950">
-            <select
-              value={project?.translation_config?.style || 'auto_smooth'}
-              onChange={(e) => onChangeTranslationStyle?.(e.target.value)}
-              disabled={!project || isBusy}
-              className="h-8 max-w-[175px] bg-slate-900 px-2 text-xs font-medium text-amber-300 focus:outline-none border-r border-slate-800 disabled:opacity-50"
-              title="Chọn văn phong & xưng hô tiếng Việt"
-            >
-              {TRANSLATION_STYLE_PRESETS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.shortLabel}
-                </option>
-              ))}
-              <option value="custom">Tự chỉnh xưng hô...</option>
-            </select>
-            <button
-              type="button"
-              disabled={!project || !project.segments?.length || isBusy}
-              onClick={onTranslate}
-              className="flex h-8 items-center gap-1.5 bg-slate-800 px-3 text-xs font-semibold text-slate-100 transition hover:bg-indigo-600 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Languages className="h-3.5 w-3.5 text-amber-400" />
-              <span>2. Dịch Việt</span>
-            </button>
-          </div>
-
-          <span className="text-slate-600">→</span>
-
+          </form>
           <button
             type="button"
-            disabled={!project || !project.segments?.length || isBusy}
-            onClick={onGenerateTts}
-            className="flex h-8 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 text-xs font-semibold text-slate-100 transition hover:border-indigo-500 hover:bg-indigo-600 disabled:cursor-not-allowed disabled:opacity-40"
+            disabled={isBusy}
+            onClick={triggerLocalVideoPick}
+            className="flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-white/10 bg-slate-800/90 text-xs font-semibold text-slate-100"
           >
-            <Volume2 className="h-3.5 w-3.5 text-violet-400" />
-            <span>3. Tạo lồng tiếng</span>
-          </button>
-
-          <span className="text-slate-600">→</span>
-
-          <button
-            type="button"
-            disabled={!project || isBusy}
-            onClick={onRender}
-            className="flex h-8 items-center gap-1.5 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 px-3.5 text-xs font-bold text-white shadow transition hover:from-emerald-500 hover:to-teal-500 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <Wand2 className="h-3.5 w-3.5" />
-            <span>4. Xuất MP4</span>
+            <Upload className="h-4 w-4 text-emerald-400" />
+            <span>Chọn file MP4 / MOV từ điện thoại hoặc máy</span>
           </button>
         </div>
+      )}
 
-        {/* Progress or Export Ready */}
-        <div className="flex items-center gap-2">
-          {jobState && (jobState.status === 'queued' || jobState.status === 'running') && (
-            <div className="flex items-center gap-2 rounded-lg border border-indigo-500/40 bg-indigo-950/50 px-3 py-1">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
-              <span className="max-w-[240px] truncate text-xs font-medium text-indigo-200">
-                {jobState.step || 'Đang xử lý...'}
-              </span>
-              <div className="h-1.5 w-24 overflow-hidden rounded-full bg-slate-800">
-                <div
-                  className="h-full bg-indigo-500 transition-all duration-300"
-                  style={{ width: `${jobState.progress || 5}%` }}
-                />
-              </div>
-              <span className="text-[11px] font-bold text-indigo-300">{jobState.progress || 0}%</span>
-            </div>
-          )}
-
-          {project?.output_video_file && !isBusy && (
-            <div className="flex items-center gap-1.5">
-              <a
-                href={mediaUrls.outputVideo(project.id, true, mediaVersion)}
-                download
-                className="flex h-8 items-center gap-1.5 rounded-lg bg-emerald-600/20 border border-emerald-500/50 px-2.5 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-600/30"
+      {/* Row 2: Modern 4-Step Visual Stepper */}
+      <div className="mt-2.5 border-t border-white/[0.08] pt-2.5">
+        <div className="no-scrollbar flex items-center justify-between gap-2 overflow-x-auto pb-0.5">
+          <div className="flex items-center gap-2">
+            {/* STEP 1: TRANSCRIBE / OCR */}
+            <div
+              className={`flex shrink-0 items-center overflow-hidden rounded-xl border transition ${
+                activeJobType === 'transcribe'
+                  ? 'border-sky-400/70 bg-sky-950/35 ring-2 ring-sky-500/20'
+                  : stepStats.total > 0
+                  ? 'border-emerald-500/35 bg-slate-900/90'
+                  : 'border-white/10 bg-slate-900/90'
+              }`}
+            >
+              <select
+                value={sourceLang}
+                onChange={(e) => setSourceLang(e.target.value)}
+                disabled={isBusy}
+                className="h-9 border-r border-white/10 bg-slate-950/80 px-2.5 text-xs font-semibold text-slate-200 focus:outline-none"
+                title="Ngôn ngữ gốc trong video"
               >
-                <Video className="h-3.5 w-3.5" />
-                <span>Tải MP4 thành phẩm</span>
-              </a>
+                <option value="zh">Trung (zh)</option>
+                <option value="en">Anh (en)</option>
+                <option value="ja">Nhật (ja)</option>
+                <option value="ko">Hàn (ko)</option>
+                <option value="auto">Tự động</option>
+              </select>
+              <select
+                value={extractMode}
+                onChange={(e) => setExtractMode(e.target.value)}
+                disabled={isBusy}
+                className="h-9 max-w-[205px] border-r border-white/10 bg-slate-950/60 px-2 text-xs font-medium text-amber-300 focus:outline-none"
+                title="Chọn nguồn tách câu thoại & căn nhịp âm thanh"
+              >
+                <option value="hybrid_audio_ocr">Nghe giọng chuẩn + Khớp chữ</option>
+                <option value="whisper_only">Chuyên sâu Nghe giọng (Pro)</option>
+                <option value="auto_ocr">Ưu tiên Phụ đề (OCR)</option>
+                <option value="ocr_only">Chỉ quét Phụ đề hình</option>
+              </select>
               <button
                 type="button"
-                onClick={onOpenFolder}
-                className="flex h-8 items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
-                title="Mở thư mục chứa file xuất"
+                disabled={!project || isBusy}
+                onClick={onTranscribe}
+                className="flex h-9 items-center gap-1.5 px-3 text-xs sm:text-[13px] font-bold text-slate-100 transition hover:bg-indigo-600/80 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
-                <span className="hidden sm:inline">Mở thư mục</span>
+                {activeJobType === 'transcribe' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+                ) : stepStats.total > 0 ? (
+                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <span className="flex h-4 w-4 items-center justify-center rounded-full bg-sky-500/25 text-[10px] font-extrabold text-sky-300">
+                    1
+                  </span>
+                )}
+                <Mic className="h-3.5 w-3.5 text-sky-400 hidden sm:inline" />
+                <span>Tách lời</span>
+                {stepStats.total > 0 && (
+                  <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                    {stepStats.total}
+                  </span>
+                )}
               </button>
+            </div>
+
+            <div className="h-[2px] w-3 shrink-0 rounded-full bg-slate-700" />
+
+            {/* STEP 2: TRANSLATE */}
+            <div
+              className={`flex shrink-0 items-center overflow-hidden rounded-xl border transition ${
+                activeJobType === 'translate'
+                  ? 'border-amber-400/70 bg-amber-950/35 ring-2 ring-amber-500/20'
+                  : stepStats.translated > 0
+                  ? 'border-emerald-500/35 bg-slate-900/90'
+                  : 'border-white/10 bg-slate-900/90'
+              }`}
+            >
+              <select
+                value={project?.target_language || 'vi'}
+                onChange={(e) => onChangeTargetLanguage?.(e.target.value)}
+                disabled={!project || isBusy}
+                className="h-9 border-r border-white/10 bg-slate-950/80 px-2.5 text-xs font-bold text-emerald-300 focus:outline-none disabled:opacity-50"
+                title="Chọn ngôn ngữ dịch & lồng tiếng đích"
+              >
+                {TARGET_LANGUAGES.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.shortLabel}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={project?.translation_config?.style || 'auto_smooth'}
+                onChange={(e) => onChangeTranslationStyle?.(e.target.value)}
+                disabled={!project || isBusy}
+                className="h-9 max-w-[165px] border-r border-white/10 bg-slate-950/60 px-2 text-xs font-medium text-amber-200 focus:outline-none disabled:opacity-50"
+                title="Chọn văn phong & xưng hô tự nhiên"
+              >
+                {getStylePresetsForTarget(project?.target_language || 'vi').map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.shortLabel}
+                  </option>
+                ))}
+                {(project?.target_language || 'vi') === 'vi' && (
+                  <option value="custom">Tự chỉnh xưng hô...</option>
+                )}
+              </select>
+              <button
+                type="button"
+                disabled={!project || !stepStats.total || isBusy}
+                onClick={onTranslate}
+                className="flex h-9 items-center gap-1.5 px-3 text-xs sm:text-[13px] font-bold text-slate-100 transition hover:bg-indigo-600/80 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {activeJobType === 'translate' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+                ) : stepStats.translated > 0 ? (
+                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <span className="flex h-4 w-4 items-center justify-center rounded-full bg-amber-500/25 text-[10px] font-extrabold text-amber-300">
+                    2
+                  </span>
+                )}
+                <Languages className="h-3.5 w-3.5 text-amber-400 hidden sm:inline" />
+                <span>{targetLangObj.buttonText.replace(/^2\.\s*/, '')}</span>
+                {stepStats.translated > 0 && (
+                  <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                    {stepStats.translated}/{stepStats.total}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            <div className="h-[2px] w-3 shrink-0 rounded-full bg-slate-700" />
+
+            {/* STEP 3: GENERATE TTS */}
+            <button
+              type="button"
+              disabled={!project || !stepStats.total || isBusy}
+              onClick={onGenerateTts}
+              className={`flex h-9 shrink-0 items-center gap-1.5 rounded-xl border px-3.5 text-xs sm:text-[13px] font-bold text-slate-100 transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                activeJobType === 'tts_all'
+                  ? 'border-violet-400/70 bg-violet-950/40 ring-2 ring-violet-500/20'
+                  : stepStats.hasDub
+                  ? 'border-emerald-500/35 bg-slate-900/90 hover:bg-indigo-600/80'
+                  : 'border-white/10 bg-slate-900/90 hover:border-indigo-400/50 hover:bg-indigo-600/80'
+              }`}
+            >
+              {activeJobType === 'tts_all' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-400" />
+              ) : stepStats.hasDub ? (
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <span className="flex h-4 w-4 items-center justify-center rounded-full bg-violet-500/25 text-[10px] font-extrabold text-violet-300">
+                  3
+                </span>
+              )}
+              <Volume2 className="h-3.5 w-3.5 text-violet-400 hidden sm:inline" />
+              <span>Tạo lồng tiếng</span>
+            </button>
+
+            <div className="h-[2px] w-3 shrink-0 rounded-full bg-slate-700" />
+
+            {/* STEP 4: RENDER MP4 */}
+            <button
+              type="button"
+              disabled={!project || isBusy}
+              onClick={onRender}
+              className="flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-500 px-4 text-xs sm:text-[13px] font-extrabold text-white shadow-lg shadow-emerald-600/20 transition hover:from-emerald-500 hover:to-teal-400 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {activeJobType === 'render' ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Wand2 className="h-4 w-4" />
+              )}
+              <span>4. Xuất MP4</span>
+            </button>
+          </div>
+
+          {/* Right side: Export Ready Buttons */}
+          {project?.output_video_file && !isBusy && (
+            <div className="flex shrink-0 items-center gap-1.5 pl-2">
+              {api.isStandalone ? (
+                <button
+                  type="button"
+                  onClick={() => api.saveOrShareOutputVideo?.(project.id)}
+                  className="flex h-9 items-center gap-1.5 rounded-xl border border-emerald-400/50 bg-emerald-500/15 px-3 text-xs sm:text-[13px] font-bold text-emerald-200 transition hover:bg-emerald-500/25"
+                >
+                  <Video className="h-4 w-4 text-emerald-300" />
+                  <span>Lưu / Chia sẻ MP4</span>
+                </button>
+              ) : (
+                <>
+                  <a
+                    href={mediaUrls.outputVideo(project.id, true, mediaVersion)}
+                    download
+                    className="flex h-9 items-center gap-1.5 rounded-xl border border-emerald-400/50 bg-emerald-500/15 px-3 text-xs sm:text-[13px] font-bold text-emerald-200 transition hover:bg-emerald-500/25"
+                  >
+                    <Video className="h-4 w-4 text-emerald-300" />
+                    <span>Tải MP4</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={onOpenFolder}
+                    className="hidden sm:flex h-9 items-center gap-1.5 rounded-xl border border-white/10 bg-slate-800/90 px-3 text-xs font-semibold text-slate-200 transition hover:bg-slate-700"
+                    title="Mở thư mục chứa file xuất trên máy tính"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
+                    <span className="hidden xl:inline">Mở thư mục</span>
+                  </button>
+                </>
+              )}
             </div>
           )}
         </div>
+
+        {/* Live Animated Job Progress Stepper Bar */}
+        {isBusy && (
+          <div className="mt-2 flex items-center gap-3 rounded-xl border border-indigo-400/35 bg-indigo-950/55 px-3.5 py-2 shadow-inner">
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-indigo-400" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="truncate font-semibold text-indigo-100">
+                  {jobState.step || 'Đang xử lý tác vụ...'}
+                </span>
+                <span className="shrink-0 font-mono font-extrabold text-indigo-300">
+                  {jobState.progress || 0}%
+                </span>
+              </div>
+              <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-900/90">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-indigo-500 via-violet-500 to-cyan-400 transition-all duration-300"
+                  style={{ width: `${Math.max(5, jobState.progress || 5)}%` }}
+                />
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </header>
   )
