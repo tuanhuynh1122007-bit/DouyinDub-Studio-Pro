@@ -116,7 +116,7 @@ public final class NativeVideoOcrEngine {
             double normY1,
             ProgressCallback prog
     ) throws Exception {
-        return extractSubtitles(videoFile, language, normX0, normY0, normX1, normY1, null, prog);
+        return extractSubtitles(videoFile, language, normX0, normY0, normX1, normY1, null, 0L, prog);
     }
 
     private static List<long[]> coalesceSpeechWindowsUs(List<double[]> rawWindows) {
@@ -150,8 +150,10 @@ public final class NativeVideoOcrEngine {
             double normX1,
             double normY1,
             List<double[]> speechHintIntervals,
+            long budgetMs, // > 0: hết giờ thì dừng và trả phần đã quét
             ProgressCallback prog
     ) throws Exception {
+        final long deadlineNs = budgetMs > 0 ? System.nanoTime() + budgetMs * 1_000_000L : Long.MAX_VALUE;
         final List<long[]> speechWindowsUs = coalesceSpeechWindowsUs(speechHintIntervals);
         final boolean guidedBySpeech = speechWindowsUs != null && !speechWindowsUs.isEmpty();
         final int workers = 2;
@@ -244,6 +246,7 @@ public final class NativeVideoOcrEngine {
 
                     long lastOutputAt = System.nanoTime();
                     while (!outputDone) {
+                        if (System.nanoTime() > deadlineNs) break;
                         if (System.nanoTime() - lastOutputAt > 30_000_000_000L) throw new java.io.IOException("Bộ giải mã video bị đứng."); // rơi xuống cách quét dự phòng
                         if (!inputDone && guidedBySpeech) {
                             // Fast-jump over non-speech / BGM / action gaps at most ONCE per speech window!
@@ -462,7 +465,7 @@ public final class NativeVideoOcrEngine {
                 }
                 events.clear();
                 sampleStepSec = 0.45;
-                extractViaRetrieverFallback(videoFile, allRecs.get(0), language, normX0, normY0, normX1, normY1, sampleStepSec, events, prog);
+                extractViaRetrieverFallback(videoFile, allRecs.get(0), language, normX0, normY0, normX1, normY1, sampleStepSec, events, deadlineNs, prog);
             }
 
             return mergeOcrEventsToSegments(events, sampleStepSec);
@@ -484,6 +487,7 @@ public final class NativeVideoOcrEngine {
             double normY1,
             double stepSec,
             List<RawOcrEvent> events,
+            long deadlineNs,
             ProgressCallback prog
     ) throws Exception {
         MediaMetadataRetriever mmr = new MediaMetadataRetriever();
@@ -492,7 +496,7 @@ public final class NativeVideoOcrEngine {
             String durStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
             double durSec = durStr != null ? Math.max(1.0, Long.parseLong(durStr.trim()) / 1000.0) : 10.0;
             int lastPct = 0;
-            for (double t = 0.0; t < durSec; t += stepSec) {
+            for (double t = 0.0; t < durSec && System.nanoTime() < deadlineNs; t += stepSec) {
                 long us = Math.round(t * 1_000_000.0);
                 Bitmap frame = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1
                         ? mmr.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, 640, 640)

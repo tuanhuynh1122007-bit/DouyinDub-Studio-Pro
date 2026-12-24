@@ -418,6 +418,7 @@ public class NativeStudioPlugin extends Plugin {
                         normX1,
                         normY1,
                         speechHints,
+                        call.getData().optLong("budgetMs", 0L),
                         (pct, msg) -> emitTranscribeProgress(pct, msg)
                 );
 

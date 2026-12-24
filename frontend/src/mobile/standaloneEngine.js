@@ -999,10 +999,14 @@ export const standaloneApi = {
       const cropNorm = determineSubtitleCropNorm(proj)
 
       let listenerHandle = null
+      // Nghe giọng và quét chữ chạy cùng lúc: chỉ cho quét chữ ghi lên thanh tiến trình sau khi nghe xong
+      let muteNative = false
+      let sttDone = false
       if (typeof NativeStudio.addListener === 'function') {
         listenerHandle = await NativeStudio.addListener('transcribeProgress', (ev) => {
-          if (ev && typeof ev.progress === 'number') {
-            prog(ev.progress, ev.step || 'Đang xử lý...')
+          if (!muteNative && ev && typeof ev.progress === 'number') {
+            const pct = sttDone ? 80 + Math.round(ev.progress / 10) : ev.progress
+            prog(pct, sttDone ? `Đã nghe xong, đang khớp chữ: ${ev.step}` : ev.step || 'Đang xử lý...')
           }
         }).catch(() => null)
       }
@@ -1037,11 +1041,12 @@ export const standaloneApi = {
             }
           })
 
-        const runNativeOcr = async (speechIntervals = null) => {
+        const runNativeOcr = async (speechIntervals = null, budgetMs = 0) => {
           const ocrRes = await NativeStudio.extractOcrSubtitlesNative({
             srcRelPath,
             language: language || proj.language || 'zh',
             ...cropNorm,
+            ...(budgetMs ? { budgetMs } : {}),
             ...(Array.isArray(speechIntervals) && speechIntervals.length > 0
               ? { speechIntervals: speechIntervals.map((c) => ({ start: c.start, end: c.end })) }
               : {}),
@@ -1134,15 +1139,25 @@ export const standaloneApi = {
           const speechHints = Array.isArray(audioAnalysis?.islands) ? audioAnalysis.islands : []
           // Stage 2 (100% overlapped): Cloud ADTS HTTP/2 STT runs while Speech-Guided Hardware OCR jumps silent gaps!
           let sttError = null
+          // Chữ phụ đề chỉ là phần phụ: quá giờ thì lấy phần đã quét, không bắt người dùng đợi
+          const ocrBudgetMs = Math.round(Math.min(90, Math.max(30, (proj.duration || 60) * 0.4))) * 1000
+          const ocrStarted = Date.now()
+          muteNative = true
           let [audioSegs, ocrSegsRaw] = await Promise.all([
-            transcribeAnalyzedIslands(audioAnalysis).catch((e) => {
-              sttError = e
-              return []
-            }),
-            speechHints.length > 0 ? runNativeOcr(speechHints).catch(() => []) : Promise.resolve([]),
+            transcribeAnalyzedIslands(audioAnalysis)
+              .catch((e) => {
+                sttError = e
+                return []
+              })
+              .finally(() => {
+                muteNative = false
+                sttDone = true
+              }),
+            speechHints.length > 0 ? runNativeOcr(speechHints, ocrBudgetMs).catch(() => []) : Promise.resolve([]),
           ])
           // Nghe không ra gì thì tự quét chữ cả video, khỏi phải đổi chế độ bằng tay
-          if (!audioSegs.length && !ocrSegsRaw.length) {
+          if (!audioSegs.length && (!ocrSegsRaw.length || Date.now() - ocrStarted >= ocrBudgetMs)) {
+            sttDone = false // chỉ còn quét chữ: hiện tiến trình thật
             prog(80, 'Không nghe được lời -> tự quét phụ đề trên cả video...')
             ocrSegsRaw = await runNativeOcr().catch(() => [])
           }
