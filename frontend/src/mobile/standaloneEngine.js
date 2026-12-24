@@ -1100,6 +1100,7 @@ export const standaloneApi = {
         }
 
         let finalAnalyzed = []
+        let warning = ''
 
         if (effMode === 'ocr_only' || effMode === 'auto_ocr') {
           prog(8, 'Đang quét phụ đề trên khung hình bằng phần cứng (ML Kit Offline)...')
@@ -1132,10 +1133,24 @@ export const standaloneApi = {
           })
           const speechHints = Array.isArray(audioAnalysis?.islands) ? audioAnalysis.islands : []
           // Stage 2 (100% overlapped): Cloud ADTS HTTP/2 STT runs while Speech-Guided Hardware OCR jumps silent gaps!
-          const [audioSegs, ocrSegsRaw] = await Promise.all([
-            transcribeAnalyzedIslands(audioAnalysis),
+          let sttError = null
+          let [audioSegs, ocrSegsRaw] = await Promise.all([
+            transcribeAnalyzedIslands(audioAnalysis).catch((e) => {
+              sttError = e
+              return []
+            }),
             speechHints.length > 0 ? runNativeOcr(speechHints).catch(() => []) : Promise.resolve([]),
           ])
+          // Nghe không ra gì thì tự quét chữ cả video, khỏi phải đổi chế độ bằng tay
+          if (!audioSegs.length && !ocrSegsRaw.length) {
+            prog(80, 'Không nghe được lời -> tự quét phụ đề trên cả video...')
+            ocrSegsRaw = await runNativeOcr().catch(() => [])
+          }
+          // Ném lỗi ở đây để không ghi đè lời thoại cũ bằng danh sách rỗng
+          if (!audioSegs.length && !ocrSegsRaw.length) {
+            throw sttError || new Error('Không tìm thấy lời thoại hay phụ đề trong video này.')
+          }
+          if (sttError) warning = `Chỉ lấy được chữ phụ đề. ${sttError.message}`
           const ocrSegs = splitLongSourceSegmentsMobile(ocrSegsRaw)
           const fused = splitLongSourceSegmentsMobile(alignAudioWithOcrMobile(audioSegs, ocrSegs))
           finalAnalyzed = attachPresetsAndGender(fused)
@@ -1155,7 +1170,7 @@ export const standaloneApi = {
           fresh._native_paths.segs = {}
         }
         const saved = await saveProjectMobile(fresh)
-        return { project: saved }
+        return { project: saved, warning }
       } finally {
         if (listenerHandle && typeof listenerHandle.remove === 'function') {
           await listenerHandle.remove().catch(() => {})

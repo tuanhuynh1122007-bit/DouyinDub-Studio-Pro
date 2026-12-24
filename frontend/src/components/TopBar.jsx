@@ -46,6 +46,7 @@ function TopBar({
   const [urlInput, setUrlInput] = useState('')
   const [mobileImportOpen, setMobileImportOpen] = useState(false)
   const [optionsOpen, setOptionsOpen] = useState(false)
+  const [extractOpen, setExtractOpen] = useState(false)
   const [light, setLight] = useState(isLightTheme)
   const fileInputRef = useRef(null)
   const isBusy = Boolean(jobState && (jobState.status === 'queued' || jobState.status === 'running'))
@@ -90,7 +91,13 @@ function TopBar({
   const targetLangObj =
     TARGET_LANGUAGES.find((t) => t.id === (project?.target_language || 'vi')) || TARGET_LANGUAGES[0]
 
-  // Màn rộng: nằm ngay cạnh nút của bước. Màn hẹp: gom vào khung "Tùy chọn".
+  // Màn rộng: ô chọn nằm cạnh nút của bước. Màn hẹp: ô chọn nguồn mở ra ngay dưới nút "Tách lời",
+  // ô chọn của bước dịch nằm trong khung "Tùy chọn".
+  const handleExtractClick = () => {
+    if (window.matchMedia('(min-width: 1024px)').matches) return onTranscribe()
+    setOptionsOpen(false)
+    setExtractOpen((v) => !v)
+  }
   const sourceSelects = (cls) => (
     <>
       <select
@@ -320,7 +327,8 @@ function TopBar({
               <button
                 type="button"
                 disabled={!project || isBusy}
-                onClick={onTranscribe}
+                onClick={handleExtractClick}
+                aria-expanded={extractOpen}
                 className="studio-step flex h-9 items-center gap-1.5 px-3 text-xs sm:text-[13px] font-bold text-slate-100 transition hover:bg-indigo-600/80 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {activeJobType === 'transcribe' ? (
@@ -432,7 +440,10 @@ function TopBar({
 
             <button
               type="button"
-              onClick={() => setOptionsOpen((v) => !v)}
+              onClick={() => {
+                setExtractOpen(false)
+                setOptionsOpen((v) => !v)
+              }}
               aria-expanded={optionsOpen}
               className={`studio-step flex items-center rounded-xl border font-semibold transition lg:hidden ${
                 optionsOpen
@@ -484,8 +495,25 @@ function TopBar({
 
         {optionsOpen && (
           <div className="mt-2 grid grid-cols-2 gap-2 lg:hidden">
-            {sourceSelects('h-11 w-full min-w-0 rounded-xl border')}
             {targetSelects('h-11 w-full min-w-0 rounded-xl border')}
+          </div>
+        )}
+
+        {extractOpen && !isBusy && (
+          <div className="mt-2 grid grid-cols-2 gap-2 lg:hidden">
+            {sourceSelects('h-11 w-full min-w-0 rounded-xl border')}
+            <button
+              type="button"
+              disabled={!project}
+              onClick={() => {
+                setExtractOpen(false)
+                onTranscribe()
+              }}
+              className="col-span-2 flex h-11 items-center justify-center gap-2 rounded-xl bg-indigo-600 text-sm font-bold text-white disabled:opacity-40"
+            >
+              <Mic className="h-4 w-4" />
+              Bắt đầu tách lời
+            </button>
           </div>
         )}
 

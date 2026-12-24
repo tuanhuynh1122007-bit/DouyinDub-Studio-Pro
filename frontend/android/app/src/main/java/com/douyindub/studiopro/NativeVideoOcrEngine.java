@@ -242,7 +242,9 @@ public final class NativeVideoOcrEngine {
                     boolean hasActiveCandidate = false;
                     boolean[] prevEmptyContour = null;
 
+                    long lastOutputAt = System.nanoTime();
                     while (!outputDone) {
+                        if (System.nanoTime() - lastOutputAt > 30_000_000_000L) throw new java.io.IOException("Bộ giải mã video bị đứng."); // rơi xuống cách quét dự phòng
                         if (!inputDone && guidedBySpeech) {
                             // Fast-jump over non-speech / BGM / action gaps at most ONCE per speech window!
                             long samplePts = extractor.getSampleTime();
@@ -294,6 +296,7 @@ public final class NativeVideoOcrEngine {
                         }
 
                         int outIdx = codec.dequeueOutputBuffer(info, 2000);
+                        if (outIdx >= 0) lastOutputAt = System.nanoTime();
                         if (outIdx >= 0) {
                             boolean isEos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                             boolean inSpeechWindow = true;

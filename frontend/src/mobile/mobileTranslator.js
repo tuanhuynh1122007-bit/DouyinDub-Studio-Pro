@@ -349,6 +349,7 @@ async function executeGeminiWithChain(preferredModel, sendForModel, onStatus = n
   if (models.length === 0) models.push('gemini-3.5-flash-lite')
 
   let lastErr = null
+  const deadline = Date.now() + 90_000 // quá mốc này thì báo lỗi, không để thanh tiến trình đứng mãi
   for (let mIdx = 0; mIdx < models.length; mIdx++) {
     const modelId = models[mIdx]
     // Resilient retry on 429/503 with global RPM cooldown so long 20-60 min videos NEVER stop halfway!
@@ -360,6 +361,7 @@ async function executeGeminiWithChain(preferredModel, sendForModel, onStatus = n
         resp = await sendForModel(modelId)
       } catch (netErr) {
         lastErr = netErr
+        if (Date.now() > deadline) throw lastErr
         const netDelay = Math.round(1500 * Math.pow(1.7, attempt) + Math.random() * 500)
         await new Promise((r) => setTimeout(r, Math.min(18000, netDelay)))
         continue
@@ -372,6 +374,7 @@ async function executeGeminiWithChain(preferredModel, sendForModel, onStatus = n
       lastErr = new Error(`Gemini HTTP ${resp.status}: ${(resp.text || '').slice(0, 180)}`)
       if (![404, 429, 500, 502, 503, 504].includes(resp.status)) throw lastErr
       if (resp.status === 404) break
+      if (resp.status === 429 && /PerDay/i.test(resp.text || '')) break // hết lượt trong ngày: chờ vô ích, đổi model
 
       const serverHintMs = parseGeminiRetryDelayMs(resp.text, resp.headers)
       const backoffMs =
@@ -380,6 +383,7 @@ async function executeGeminiWithChain(preferredModel, sendForModel, onStatus = n
           : Math.min(15000, Math.round(1400 * Math.pow(1.8, attempt)))
       const jitterMs = Math.round(Math.random() * 600)
       const waitMs = backoffMs + jitterMs
+      if (Date.now() + waitMs > deadline) throw lastErr
 
       if (resp.status === 429) {
         _geminiGlobalCooldownUntil = Math.max(_geminiGlobalCooldownUntil, Date.now() + waitMs)
@@ -712,28 +716,37 @@ export function splitOversizedTranslatedSegmentsMobile(segments = [], targetLang
 // ---------------------------------------------------------------------------
 // 1. Standalone Mobile Speech-to-Text (Gemini Audio / OpenAI / On-Device Whisper WASM)
 // ---------------------------------------------------------------------------
-let wasmTranscriberPromise = null
+let whisperWorker = null
 
 async function getOnDeviceWhisperPipeline(onProgress) {
-  if (!wasmTranscriberPromise) {
-    wasmTranscriberPromise = (async () => {
-      const cdnUrl = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.4.2/+esm'
-      const mod = await import(/* @vite-ignore */ cdnUrl)
-      mod.env.allowLocalModels = false
-      return mod.pipeline('automatic-speech-recognition', 'onnx-community/whisper-tiny', {
-        dtype: 'q8',
-        progress_callback: (info) => {
-          if (info?.status === 'progress' && onProgress) {
-            onProgress(`Đang tải mô hình nghe giọng Offline (${Math.round(info.progress || 0)}%)...`)
-          }
-        },
-      })
-    })().catch((err) => {
-      wasmTranscriberPromise = null
-      throw err
+  return (slice, opts) =>
+    new Promise((resolve, reject) => {
+      const worker = (whisperWorker ||= new Worker(new URL('./whisperWorker.js', import.meta.url), { type: 'module' }))
+      let timer
+      const fail = (msg) => {
+        clearTimeout(timer)
+        worker.terminate()
+        whisperWorker = null
+        reject(new Error(msg))
+      }
+      const arm = () => {
+        clearTimeout(timer)
+        timer = setTimeout(() => fail('Bộ nghe giọng Offline không phản hồi. Hãy nhập khóa Gemini trong Cài đặt.'), 90_000)
+      }
+      arm()
+      worker.onmessage = ({ data }) => {
+        if (data.progress != null) {
+          arm()
+          onProgress?.(`Đang tải mô hình nghe giọng Offline (${data.progress}%)...`)
+          return
+        }
+        if (data.error) return fail(data.error)
+        clearTimeout(timer)
+        resolve({ text: data.text })
+      }
+      worker.onerror = (e) => fail(e?.message || 'Không khởi động được bộ nghe giọng Offline.')
+      worker.postMessage({ slice, opts })
     })
-  }
-  return wasmTranscriberPromise
 }
 
 // Bản JS của detect_text_language trong backend/services/stt_service.py
@@ -747,6 +760,16 @@ export function detectTextLanguage(text) {
   if (hangul > kana + han) return 'ko'
   if (kana && kana >= 0.1 * (kana + han)) return 'ja'
   return han ? 'zh' : null
+}
+
+function describeSttError(err) {
+  const msg = String(err?.message || err)
+  const why = /HTTP (400|401|403)\b/.test(msg)
+    ? 'Khóa Gemini không dùng được. Vào Cài đặt kiểm tra hoặc nhập khóa mới.'
+    : /HTTP 429/.test(msg)
+      ? 'Khóa Gemini đã hết lượt dùng. Đợi một lúc rồi bấm Tách lời lại.'
+      : 'Không kết nối được máy chủ nghe giọng. Kiểm tra mạng rồi bấm Tách lời lại.'
+  return `${why} (${msg.slice(0, 90)})`
 }
 
 export async function transcribeIslandsMobile({
@@ -777,6 +800,9 @@ export async function transcribeIslandsMobile({
 
   let failedIslands = [...islands]
   const geminiSegments = []
+  let sttError = null
+  // Khóa sai hoặc bị từ chối: thử lại hay chia nhỏ lô đều vô ích
+  const isFatal = (e) => /HTTP (400|401|403)\b/.test(String(e?.message))
 
   // Tier 1: Turbo 4-Worker Native ADTS AAC 16kHz Batch, tối đa 36 cụm/lô (10.8x smaller upload, 0MB JS bridge overhead)
   if (geminiKey) {
@@ -873,7 +899,8 @@ export async function transcribeIslandsMobile({
       try {
         return await transcribeChunkGroup(chunkIslands)
       } catch (err) {
-        if (chunkIslands.length > 4) {
+        sttError = err
+        if (chunkIslands.length > 4 && !isFatal(err)) {
           const mid = Math.ceil(chunkIslands.length / 2)
           const res = []
           try {
@@ -896,7 +923,8 @@ export async function transcribeIslandsMobile({
 
     const sttWorker = async (workerIdx) => {
       for (let bIdx = workerIdx; bIdx < batches.length; bIdx += concurrency) {
-        batchResults[bIdx] = await runBatchIsolated(batches[bIdx])
+        if (sttError && isFatal(sttError)) unrecoveredIslands.push(...batches[bIdx])
+        else batchResults[bIdx] = await runBatchIsolated(batches[bIdx])
         completedBatches++
         const doneClips = Math.min(validIslands.length, completedBatches * batchSize)
         onProgress?.(
@@ -911,7 +939,8 @@ export async function transcribeIslandsMobile({
 
     // Recovery pass: NEVER drop the second half of a long video on temporary RPM limits!
     let stillMissing = unrecoveredIslands
-    for (let pass = 1; pass <= 2 && stillMissing.length > 0; pass++) {
+    // Chưa lô nào thành công thì dịch vụ đang hỏng hẳn, không nghe bù nữa
+    for (let pass = 1; pass <= 2 && stillMissing.length > 0 && geminiSegments.length > 0; pass++) {
       onProgress?.(
         78 + pass * 3,
         `Đang nghe bù ${stillMissing.length} cụm thoại còn sót để đủ 100% video (lượt ${pass})...`
@@ -975,6 +1004,7 @@ export async function transcribeIslandsMobile({
   }
 
   const all = [...geminiSegments, ...fallbackSegments]
+  if (!all.length && sttError) throw new Error(describeSttError(sttError))
   all.sort((a, b) => a.start - b.start)
   all.forEach((s, idx) => {
     s.index = idx + 1

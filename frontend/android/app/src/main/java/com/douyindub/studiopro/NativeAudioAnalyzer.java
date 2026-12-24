@@ -105,7 +105,9 @@ public final class NativeAudioAnalyzer {
             int lastPct = 0;
 
             try (FileOutputStream fos = new FileOutputStream(pcmCacheFile)) {
+                long lastOutputAt = System.nanoTime();
                 while (!outputDone) {
+                    if (System.nanoTime() - lastOutputAt > 30_000_000_000L) throw new java.io.IOException("Bộ giải mã âm thanh bị đứng.");
                     if (!inputDone) {
                         int inIdx = codec.dequeueInputBuffer(2000);
                         if (inIdx >= 0) {
@@ -125,6 +127,7 @@ public final class NativeAudioAnalyzer {
                     }
 
                     int outIdx = codec.dequeueOutputBuffer(info, 2000);
+                    if (outIdx >= 0) lastOutputAt = System.nanoTime();
                     if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         MediaFormat outFmt = codec.getOutputFormat();
                         if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
@@ -761,7 +764,9 @@ public final class NativeAudioAnalyzer {
             boolean outputDone = false;
             long totalBytesFed = 0L;
 
+            long lastOutputAt = System.nanoTime();
             while (!outputDone) {
+                if (System.nanoTime() - lastOutputAt > 30_000_000_000L) throw new java.io.IOException("Bộ giải mã âm thanh bị đứng.");
                 if (!inputDone) {
                     int inIdx = encoder.dequeueInputBuffer(2000);
                     if (inIdx >= 0) {
@@ -792,6 +797,7 @@ public final class NativeAudioAnalyzer {
                 }
 
                 int outIdx = encoder.dequeueOutputBuffer(info, 2000);
+                if (outIdx >= 0) lastOutputAt = System.nanoTime();
                 if (outIdx >= 0) {
                     boolean isConfig = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
                     boolean isEos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;

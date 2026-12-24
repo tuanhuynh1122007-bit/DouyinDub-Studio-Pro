@@ -368,3 +368,41 @@ test('mobile translation falls back to MyMemory when Google fails', async () => 
   assert.match(out[0].vi_text, /đi thôi/)
   assert.doesNotMatch(out[0].vi_text, /[<"]/)
 })
+
+test('mobile listening with a rejected key fails fast with a clear message', async () => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js')
+  let calls = 0
+  await assert.rejects(
+    transcribeIslandsMobile({
+      islands: Array.from({ length: 80 }, (_, i) => ({ start: i * 2, end: i * 2 + 1 })),
+      settings: { gemini_api_key: 'bad' },
+      nativeGeminiAudioBatch: async () => {
+        calls++
+        return { status: 400, text: 'API key not valid' }
+      },
+    }),
+    /Khóa Gemini không dùng được/,
+  )
+  assert.equal(calls, 4)
+})
+
+test('mobile offline listening runs in a worker, not on the screen thread', async () => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js')
+  const RealWorker = globalThis.Worker
+  globalThis.Worker = class {
+    postMessage() {
+      queueMicrotask(() => this.onmessage({ data: { text: '我们走吧' } }))
+    }
+    terminate() {}
+  }
+  try {
+    const segs = await transcribeIslandsMobile({
+      islands: [{ start: 0, end: 1 }],
+      pcm16k: new Float32Array(32000),
+      settings: {},
+    })
+    assert.equal(segs[0].source_text, '我们走吧')
+  } finally {
+    globalThis.Worker = RealWorker
+  }
+})

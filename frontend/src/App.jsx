@@ -260,7 +260,8 @@ export default function App() {
         if (job.result?.project) setProject(job.result.project)
         setMediaVersion(Date.now())
         await refreshProjectList()
-        notify('Đã tách phụ đề/lời thoại & nhận diện giọng Nam/Nữ!')
+        if (job.result?.warning) notify(job.result.warning, 'error')
+        else notify('Đã tách phụ đề/lời thoại & nhận diện giọng Nam/Nữ!')
       },
       pid
     )
