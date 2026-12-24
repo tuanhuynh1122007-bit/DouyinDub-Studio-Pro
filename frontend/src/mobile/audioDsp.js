@@ -619,3 +619,22 @@ export function uint8ToBase64(bytes) {
   }
   return btoa(binary)
 }
+
+// Rút quãng nghỉ giữa câu còn tối đa maxPauseSec (như silenceremove bên máy tính, ngưỡng khoảng -42 dB)
+export function shortenInnerPauses(pcm, sr, maxPauseSec = 0.22, threshold = 0.008) {
+  const win = Math.max(1, Math.round(sr * 0.01))
+  const keep = Math.round(maxPauseSec / 0.01)
+  const out = new Float32Array(pcm.length)
+  let n = 0
+  let quiet = 0
+  for (let p = 0; p < pcm.length; p += win) {
+    const chunk = pcm.subarray(p, p + win)
+    let sum = 0
+    for (let i = 0; i < chunk.length; i++) sum += chunk[i] * chunk[i]
+    quiet = Math.sqrt(sum / chunk.length) < threshold ? quiet + 1 : 0
+    if (quiet > keep) continue
+    out.set(chunk, n)
+    n += chunk.length
+  }
+  return out.slice(0, n)
+}

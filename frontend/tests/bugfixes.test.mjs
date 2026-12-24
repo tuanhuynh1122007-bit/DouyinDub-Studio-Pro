@@ -322,3 +322,49 @@ test('mobile cloud listening splits a short video across four parallel batches',
   assert.deepEqual(sizes, [10, 10, 10, 10])
   assert.equal(segs.length, 40)
 })
+
+test('mobile dubbing retries flaky lines, gives up early on a dead voice and keeps the other voice', async () => {
+  const { runTtsRounds } = await import('../src/mobile/ttsRounds.js')
+  const calls = []
+  const made = new Set()
+  const voices = [...Array(30).fill('A'), 'B', 'B', 'B']
+  await runTtsRounds({
+    voices,
+    concurrency: 4,
+    skipLine: () => {},
+    makeLine: async (i) => {
+      calls.push(i)
+      const firstTry = calls.filter((x) => x === i).length === 1
+      if (voices[i] === 'A' || (i === 31 && firstTry)) return false
+      made.add(i)
+      return true
+    },
+  })
+  assert.deepEqual([...made].sort(), [30, 31, 32])
+  assert.ok(calls.filter((i) => i < 30).length <= 6 + 4)
+})
+
+test('mobile shortens long pauses inside a line but keeps the speech', async () => {
+  const { shortenInnerPauses } = await import('../src/mobile/audioDsp.js')
+  const sr = 1000
+  const tone = new Float32Array(500).fill(0.3)
+  const pcm = new Float32Array([...tone, ...new Float32Array(1000), ...tone])
+  assert.equal(shortenInnerPauses(pcm, sr).length, 1220)
+})
+
+test('mobile translation falls back to MyMemory when Google fails', async () => {
+  const { translateSegmentsMobile } = await import('../src/mobile/mobileTranslator.js')
+  const failed = []
+  const out = await translateSegmentsMobile({
+    segments: [{ id: 'a', index: 1, start: 0, end: 3, source_text: '我们走吧', vi_text: '' }],
+    sourceLanguage: 'zh',
+    nativeHttp: async ({ url }) => {
+      if (!url.includes('mymemory')) throw new Error('HTTP 429')
+      return { status: 200, text: JSON.stringify({ responseData: { translatedText: 'Chúng ta đi thôi. "<x id="6"/> ' } }) }
+    },
+    failed,
+  })
+  assert.deepEqual(failed, [])
+  assert.match(out[0].vi_text, /đi thôi/)
+  assert.doesNotMatch(out[0].vi_text, /[<"]/)
+})

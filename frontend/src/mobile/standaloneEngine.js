@@ -16,6 +16,7 @@ import {
   mixFinalAudioTrack,
   readMonoWav16FromUrl,
   timeStretchWsola,
+  shortenInnerPauses,
   trimOuterSilencePcm,
   uint8ToBase64,
 } from './audioDsp'
@@ -29,6 +30,7 @@ import {
   transcribeIslandsMobile,
   translateSegmentsMobile,
 } from './mobileTranslator'
+import { runTtsRounds } from './ttsRounds'
 import { renderMp4OnDevice } from './mp4Renderer'
 
 export const isStandaloneNativeApp = () => {
@@ -506,7 +508,7 @@ async function synthesizeTrimmedPcmMobile({ text, voiceName, pitchHz, ratePct, t
   const relMp3 = `cache/tts_${tempKey}.mp3`
   let lastErr = null
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
     try {
       const req = buildEdgeTtsRequest({
         text: clean,
@@ -607,16 +609,18 @@ async function generateSegmentTtsMobile(project, seg, nextSeg, existingAbsPath =
     ratePct: updated.rate_pct,
     tempKey: `${project.id}_${updated.id}`,
   })
-  const rawDur = rawPcm.length / sr
+  // Dài hơn khung thì rút quãng nghỉ giữa câu trước, để đỡ phải ép đọc nhanh
+  const fitPcm = rawPcm.length / sr > targetSlot ? shortenInnerPauses(rawPcm, sr) : rawPcm
+  const rawDur = fitPcm.length / sr
 
-  let finalPcm = rawPcm
+  let finalPcm = fitPcm
   let appliedTempo = 1.0
   let overflow = false
 
   if (rawDur > targetSlot && rawDur <= hardMaxSlot) {
     appliedTempo = Math.min(1.22, Number((rawDur / Math.max(0.2, targetSlot)).toFixed(3)))
     if (appliedTempo > 1.02) {
-      finalPcm = timeStretchWsola(rawPcm, sr, appliedTempo)
+      finalPcm = timeStretchWsola(fitPcm, sr, appliedTempo)
     } else {
       appliedTempo = 1.0
     }
@@ -624,7 +628,7 @@ async function generateSegmentTtsMobile(project, seg, nextSeg, existingAbsPath =
     const neededHard = rawDur / Math.max(0.2, hardMaxSlot)
     const neededTarget = rawDur / Math.max(0.2, Math.min(targetSlot, hardMaxSlot))
     appliedTempo = Math.min(1.32, Number(Math.max(neededHard, Math.min(1.22, neededTarget)).toFixed(3)))
-    finalPcm = timeStretchWsola(rawPcm, sr, appliedTempo)
+    finalPcm = timeStretchWsola(fitPcm, sr, appliedTempo)
     overflow = neededHard > 1.32
   }
 
@@ -1313,9 +1317,7 @@ export const standaloneApi = {
       const results = new Array(ordered.length)
       let done = 0
       let lastErr = null
-      const concurrency = 5
 
-      // Một câu lỗi không được làm hỏng cả lượt: để trống câu đó, thử lại ở lượt 2
       async function makeLine(i) {
         const seg = ordered[i]
         const nxt = i + 1 < ordered.length ? ordered[i + 1] : null
@@ -1326,37 +1328,36 @@ export const standaloneApi = {
           return true
         } catch (err) {
           lastErr = err
-          results[i] = {
-            ...seg,
-            index: i + 1,
-            tts_file: null,
-            tts_duration: 0,
-            applied_tempo: 1.0,
-            overflow: false,
-            _tts_sig: '',
-          }
+          skipLine(i)
           return false
         }
       }
-
-      const failed = []
-      async function worker(startIdx) {
-        for (let i = startIdx; i < ordered.length; i += concurrency) {
-          if (!(await makeLine(i))) failed.push(i)
-          done++
-          prog(
-            Math.round(8 + (done / Math.max(1, ordered.length)) * 78),
-            `Đang tạo giọng & cắt khoảng lặng câu ${done}/${ordered.length}...`
-          )
+      function skipLine(i) {
+        results[i] = {
+          ...ordered[i],
+          index: i + 1,
+          tts_file: null,
+          tts_duration: 0,
+          applied_tempo: 1.0,
+          overflow: false,
+          _tts_sig: '',
         }
       }
 
-      await Promise.all(
-        Array.from({ length: Math.min(concurrency, ordered.length) }, (_, k) => worker(k))
-      )
-      if (failed.length < ordered.length) {
-        for (const i of failed) await makeLine(i)
-      }
+      await runTtsRounds({
+        voices: ordered.map((s) => s.voice_name),
+        makeLine,
+        skipLine,
+        onDone: (round, left) => {
+          if (round === 0) done++
+          prog(
+            Math.round(8 + (done / Math.max(1, ordered.length)) * 78),
+            round === 0
+              ? `Đang tạo giọng & cắt khoảng lặng câu ${done}/${ordered.length}...`
+              : `Máy chủ giọng đang chập chờn, thử lại (còn ${left} câu)...`
+          )
+        },
+      })
       if (lastErr && !results.some((s) => s.tts_file)) throw lastErr
 
       fresh.segments = results

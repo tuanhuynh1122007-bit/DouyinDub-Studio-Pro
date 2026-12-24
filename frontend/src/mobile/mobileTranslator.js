@@ -1080,6 +1080,32 @@ async function translateGoogleGtxMobile(nativeHttp, segments, targetIds, eff, so
   return outMap
 }
 
+// shortcut: MyMemory giới hạn khoảng 5000 ký tự/ngày, đổi nguồn khác nếu hay chạm trần
+async function translateMyMemoryMobile(nativeHttp, segs, sourceLanguage, target) {
+  const codes = { vi: 'vi-VN', zh: 'zh-CN', ja: 'ja-JP', en: 'en-US', ko: 'ko-KR' }
+  const out = {}
+  for (const seg of segs) {
+    const src = String(seg.source_text || '').trim()
+    const lang = detectTextLanguage(src) || sourceLanguage
+    if (!src || !codes[lang] || !codes[target] || lang === target) continue
+    try {
+      const r = await nativeHttp({
+        url: `https://api.mymemory.translated.net/get?q=${encodeURIComponent(src)}&langpair=${codes[lang]}|${codes[target]}`,
+        method: 'GET',
+      })
+      let val = String(JSON.parse(r.text || '{}')?.responseData?.translatedText || '').replace(/<[^>]*>/g, '').trim()
+      // Kho câu của MyMemory hay để sót thẻ và dấu nháy lẻ
+      if (val.split('"').length % 2 === 0) val = val.replace(/\s*"$/, '').trim()
+      if (r.status !== 200 || val.toUpperCase().includes('MYMEMORY WARNING')) break
+      const stillSource = (target === 'vi' || target === 'en') && /[\u3040-\u30ff\u4e00-\u9fff]/.test(val)
+      if (val && !stillSource) out[seg.id] = val
+    } catch {
+      break
+    }
+  }
+  return out
+}
+
 export async function translateSegmentsMobile({
   segments,
   segmentIds = null,
@@ -1283,6 +1309,12 @@ export async function translateSegmentsMobile({
       tgt
     ).catch(() => ({}))
     Object.assign(translatedMap, rescue)
+  }
+  // Nguồn cuối như bản máy tính, không cần khóa
+  const afterGoogle = targets.filter((s) => !String(translatedMap[s.id] || '').trim())
+  if (afterGoogle.length > 0) {
+    usedGoogleFallback = true
+    Object.assign(translatedMap, await translateMyMemoryMobile(nativeHttp, afterGoogle, sourceLanguage, tgt))
   }
   failed.push(...targets.filter((s) => !String(translatedMap[s.id] || '').trim()).map((s) => s.id))
 
