@@ -107,6 +107,201 @@ public final class NativeVideoOcrEngine {
         return TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());
     }
 
+    /** Phụ đề của video là chữ nước nào, nằm ở dải ngang nào. `distinct` = số dòng khác nhau đã thấy ở dải đó. */
+    private static final class CaptionProbe {
+        String language = "";
+        double y0;
+        double y1;
+        int distinct;
+        boolean wordByWord;
+    }
+
+    private static final class ProbeRow {
+        final int frame;
+        final double y0;
+        final double y1;
+        final String text;
+
+        ProbeRow(int frame, double y0, double y1, String text) {
+            this.frame = frame;
+            this.y0 = y0;
+            this.y1 = y1;
+            this.text = text;
+        }
+
+        boolean near(ProbeRow o) {
+            return Math.abs((y0 + y1) - (o.y0 + o.y1)) / 2 <= 0.04;
+        }
+
+        boolean sameText(ProbeRow o) {
+            return textSimilarity(text, o.text) >= 0.6;
+        }
+    }
+
+    private static String probedKey = "";
+    private static CaptionProbe probed;
+
+    /**
+     * Xem thử vài khung hình trước khi quét cả video. Bộ đọc chữ Trung không biết kana nên phải thử cả bộ chữ Nhật
+     * (và Hàn khi hai bộ kia không thấy gì) rồi mới chọn; tin theo chữ trên hình, không tin mục ngôn ngữ đang chọn.
+     */
+    private static synchronized CaptionProbe probeCaptions(File video, String hint, List<double[]> speech, long deadlineNs) {
+        String key = video.getAbsolutePath() + "|" + video.length() + "|" + video.lastModified() + "|" + hint;
+        if (key.equals(probedKey)) return probed;
+        // Máy yếu thì xem thử tốn nhiều giây: chỉ được dùng một phần tư thời gian, phần còn lại để quét thật
+        final long started = System.nanoTime();
+        final long probeEnd = started + (deadlineNs == Long.MAX_VALUE ? TimeUnit.SECONDS.toNanos(90) : (deadlineNs - started) / 4);
+        String[] langs = hint.startsWith("en") || hint.startsWith("vi")
+                ? new String[]{"en"}
+                : hint.startsWith("ko") ? new String[]{"ko", "zh", "ja"} : new String[]{"zh", "ja", "ko"};
+        List<TextRecognizer> recs = new ArrayList<>();
+        List<List<ProbeRow>> rows = new ArrayList<>();
+        for (String l : langs) {
+            recs.add(createRecognizer(l));
+            rows.add(new ArrayList<>());
+        }
+        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        try {
+            mmr.setDataSource(video.getAbsolutePath());
+            String durText = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+            double dur = durText != null ? Long.parseLong(durText.trim()) / 1000.0 : 10.0;
+            int count = (int) Math.min(30, Math.max(12, dur / 8));
+            int grabbed = 0;
+            scan:
+            for (int lot = 0; lot < 3; lot++) { // rải đều cả video ngay từ lượt đầu để dừng được sớm
+                for (int i = lot; i < count; i += 3) {
+                    if (System.nanoTime() > probeEnd) break scan;
+                    double t = dur * (i + 0.5) / count;
+                    if (speech != null && !speech.isEmpty()) {
+                        double[] s = speech.get(Math.min(speech.size() - 1, (int) ((i + 0.5) * speech.size() / count)));
+                        t = (s[0] + s[1]) / 2; // đang có người nói thì dễ có phụ đề nhất
+                    }
+                    long us = Math.round(t * 1_000_000.0);
+                    Bitmap frame = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1
+                            ? mmr.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, 640, 640)
+                            : mmr.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST);
+                    if (frame == null) continue;
+                    grabbed++;
+                    boolean needThird = rows.get(0).isEmpty() && (rows.size() < 2 || rows.get(1).isEmpty());
+                    InputImage image = InputImage.fromBitmap(frame, 0);
+                    List<com.google.android.gms.tasks.Task<Text>> reads = new ArrayList<>();
+                    for (int r = 0; r < recs.size() && (r < 2 || needThird); r++) reads.add(recs.get(r).process(image));
+                    final int fw = frame.getWidth();
+                    final int fh = frame.getHeight();
+                    Tasks.whenAllComplete(reads).addOnCompleteListener(Runnable::run, done -> frame.recycle());
+                    for (int r = 0; r < reads.size(); r++) {
+                        Text text = Tasks.await(reads.get(r), Math.max(1L, probeEnd - System.nanoTime()), TimeUnit.NANOSECONDS);
+                        for (Text.TextBlock block : text.getTextBlocks()) {
+                            for (Text.Line line : block.getLines()) {
+                                Rect box = line.getBoundingBox();
+                                String txt = line.getText() == null ? "" : line.getText().replaceAll("\\s+", " ").trim();
+                                if (box == null || txt.isEmpty()) continue;
+                                if (Math.abs(box.exactCenterX() / fw - 0.5) > 0.15) continue;
+                                if (box.height() < 0.03 * Math.min(fw, fh)) continue;
+                                if (box.width() < 0.8 * box.height()) continue; // chữ viết dọc
+                                rows.get(r).add(new ProbeRow(i, box.top / (double) fh, box.bottom / (double) fh, txt));
+                            }
+                        }
+                    }
+                }
+                int pick = pickScript(langs, rows);
+                CaptionProbe found = pickBand(rows.get(pick));
+                found.language = langs[pick];
+                if (found.distinct >= 5 || (lot == 2 && grabbed >= count / 2)) {
+                    probed = found;
+                    probedKey = key;
+                    return found;
+                }
+            }
+        } catch (Exception ignored) {
+            // không xem thử hết được thì dùng phần đã thấy
+        } finally {
+            for (TextRecognizer r : recs) r.close();
+            try { mmr.release(); } catch (Exception ignored) {}
+        }
+        int pick = pickScript(langs, rows);
+        CaptionProbe partial = pickBand(rows.get(pick));
+        partial.language = langs[pick];
+        return partial.distinct > 0 ? partial : null; // chưa thấy chữ nào thì quét vùng mặc định như cũ
+    }
+
+    /** Lần đọc đầu phải nạp mô hình, máy yếu mất hơn 8 giây. */
+    private static final long READ_WAIT_SEC = 25;
+
+    /** Chỉ hủy ảnh khi ML Kit đã xong hẳn: hết giờ chờ mà hủy ngay thì nó đọc trúng ảnh hỏng và có thể làm văng app. */
+    private static Text readThenRecycle(TextRecognizer recognizer, Bitmap bmp) throws Exception {
+        com.google.android.gms.tasks.Task<Text> reading = recognizer.process(InputImage.fromBitmap(bmp, 0));
+        reading.addOnCompleteListener(Runnable::run, done -> bmp.recycle());
+        return Tasks.await(reading, READ_WAIT_SEC, TimeUnit.SECONDS);
+    }
+
+    private static int countChars(List<ProbeRow> rows, String charClass) {
+        int n = 0;
+        for (ProbeRow r : rows) n += r.text.length() - r.text.replaceAll(charClass, "").length();
+        return n;
+    }
+
+    private static int pickScript(String[] langs, List<List<ProbeRow>> rows) {
+        int best = 0;
+        for (int i = 0; i < langs.length; i++) {
+            // Đọc chữ Trung bằng bộ Nhật đôi khi ra vài kana lẻ, nên hiragana phải chiếm tỉ lệ đáng kể
+            if (langs[i].equals("ja")) {
+                int kana = countChars(rows.get(i), "[\\u3041-\\u3096]");
+                if (kana >= 6 && kana >= 0.2 * countChars(rows.get(i), "[\\u3041-\\u30ff\\u4e00-\\u9fff]")) return i;
+            } else if (langs[i].equals("ko") && countChars(rows.get(i), "[\\uac00-\\ud7af]") >= 6) {
+                return i;
+            } else if (langs[i].equals("zh")) {
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /** Như _pick_caption_band ở backend: phụ đề là chữ ĐỔI nội dung ở cùng độ cao, logo thì đứng yên một nội dung. */
+    private static CaptionProbe pickBand(List<ProbeRow> rows) {
+        List<ProbeRow> moving = new ArrayList<>();
+        for (ProbeRow r : rows) {
+            java.util.Set<Integer> frames = new java.util.HashSet<>();
+            for (ProbeRow o : rows) if (r.near(o) && r.sameText(o)) frames.add(o.frame);
+            if (frames.size() < 3) moving.add(r);
+        }
+        CaptionProbe out = new CaptionProbe();
+        List<ProbeRow> best = new ArrayList<>();
+        for (ProbeRow seed : moving) {
+            List<ProbeRow> group = new ArrayList<>();
+            List<ProbeRow> distinct = new ArrayList<>();
+            for (ProbeRow r : moving) {
+                if (!seed.near(r)) continue;
+                group.add(r);
+                boolean seen = false;
+                for (ProbeRow d : distinct) seen |= d.sameText(r);
+                if (!seen) distinct.add(r);
+            }
+            if (distinct.size() > out.distinct || (distinct.size() == out.distinct && seed.y0 > best.get(0).y0)) {
+                out.distinct = distinct.size();
+                best = group;
+            }
+        }
+        if (best.isEmpty()) return out;
+        double[] heights = new double[best.size()];
+        int[] sizes = new int[best.size()];
+        out.y0 = 1;
+        for (int i = 0; i < best.size(); i++) {
+            ProbeRow r = best.get(i);
+            heights[i] = r.y1 - r.y0;
+            sizes[i] = r.text.matches(".*[A-Za-zÀ-ỹ].*") ? r.text.split(" ").length : r.text.length();
+            out.y0 = Math.min(out.y0, r.y0);
+            out.y1 = Math.max(out.y1, r.y1);
+        }
+        java.util.Arrays.sort(heights);
+        java.util.Arrays.sort(sizes);
+        double lineH = heights[heights.length / 2];
+        out.y0 = Math.max(0, out.y0 - 1.3 * lineH); // chừa chỗ cho dòng thứ hai nằm phía trên
+        out.y1 = Math.min(1, out.y1 + 0.7 * lineH);
+        out.wordByWord = sizes[sizes.length / 2] <= 1;
+        return out;
+    }
+
     public static JSArray extractSubtitles(
             File videoFile,
             String language,
@@ -144,11 +339,11 @@ public final class NativeVideoOcrEngine {
 
     public static JSArray extractSubtitles(
             File videoFile,
-            String language,
+            String languageHint,
             double normX0,
-            double normY0,
+            double defaultY0,
             double normX1,
-            double normY1,
+            double defaultY1,
             List<double[]> speechHintIntervals,
             long budgetMs, // > 0: hết giờ thì dừng và trả phần đã quét
             ProgressCallback prog
@@ -156,6 +351,17 @@ public final class NativeVideoOcrEngine {
         final long deadlineNs = budgetMs > 0 ? System.nanoTime() + budgetMs * 1_000_000L : Long.MAX_VALUE;
         final List<long[]> speechWindowsUs = coalesceSpeechWindowsUs(speechHintIntervals);
         final boolean guidedBySpeech = speechWindowsUs != null && !speechWindowsUs.isEmpty();
+        String hint = languageHint == null ? "" : languageHint.trim().toLowerCase();
+        CaptionProbe probe = probeCaptions(videoFile, hint, speechHintIntervals, deadlineNs);
+        // Đã có đường nghe giọng thì không quét cả video để tìm thứ không có
+        if (guidedBySpeech && probe != null && (probe.distinct == 0 || (probe.wordByWord && probe.distinct >= 3))) {
+            return new JSArray();
+        }
+        final String language = probe != null && probe.distinct > 0 ? probe.language : hint;
+        final boolean sure = probe != null && probe.distinct >= 3;
+        final boolean seen = probe != null && probe.distinct > 0;
+        final double normY0 = sure ? probe.y0 : seen ? Math.min(defaultY0, probe.y0) : defaultY0;
+        final double normY1 = sure ? probe.y1 : seen ? Math.max(defaultY1, probe.y1) : defaultY1;
         final int workers = 2;
         final BlockingQueue<TextRecognizer> recPool = new ArrayBlockingQueue<>(workers);
         final List<TextRecognizer> allRecs = new ArrayList<>(workers);
@@ -405,16 +611,17 @@ public final class NativeVideoOcrEngine {
                                     ocrPermits.acquire();
                                     futureTimeline.add(ocrPool.submit(() -> {
                                         TextRecognizer rec = recPool.take();
+                                        boolean boostUsed = false;
                                         try {
                                             String lineText = runMlKitOnStrip(rec, fBmp, language);
                                             // Retry on color-isolated high-contrast bitmap when colored subtitles confuse normal OCR
                                             if (lineText.isEmpty() && fBoost != null) {
+                                                boostUsed = true;
                                                 lineText = runMlKitOnStrip(rec, fBoost, language);
                                             }
                                             return new RawOcrEvent(tSec, lineText, false);
                                         } finally {
-                                            fBmp.recycle();
-                                            if (fBoost != null) fBoost.recycle();
+                                            if (fBoost != null && !boostUsed) fBoost.recycle();
                                             recPool.put(rec);
                                             ocrPermits.release();
                                         }
@@ -517,7 +724,6 @@ public final class NativeVideoOcrEngine {
                 Bitmap crop = Bitmap.createBitmap(frame, cx, cy, cw, ch);
                 if (crop != frame) frame.recycle();
                 String txt = runMlKitOnStrip(recognizer, crop, language);
-                crop.recycle();
                 if (!txt.isEmpty()) {
                     events.add(new RawOcrEvent(t, txt, false));
                 }
@@ -797,11 +1003,12 @@ public final class NativeVideoOcrEngine {
         return stUnion >= 20 && (stInter / (double) stUnion) >= 0.64;
     }
 
+    /** Đọc xong thì `bmp` bị hủy, bên gọi không dùng lại. */
     private static String runMlKitOnStrip(TextRecognizer recognizer, Bitmap bmp, String language) {
         try {
             int w = bmp.getWidth();
             int h = bmp.getHeight();
-            Text result = Tasks.await(recognizer.process(InputImage.fromBitmap(bmp, 0)), 8, TimeUnit.SECONDS);
+            Text result = readThenRecycle(recognizer, bmp);
             if (result == null) return "";
 
             boolean isEn = language != null && language.toLowerCase().startsWith("en");
@@ -827,6 +1034,11 @@ public final class NativeVideoOcrEngine {
                 }
             }
             if (kept.isEmpty()) return "";
+            // Furigana: chữ kana nhỏ ghi cách đọc nằm trên kanji, đọc lẫn vào là câu bị lặp
+            int tallest = 0;
+            for (Text.Line l : kept) tallest = Math.max(tallest, l.getBoundingBox().height());
+            final double small = 0.6 * tallest;
+            kept.removeIf(l -> l.getBoundingBox().height() < small && l.getText().matches("[\\u3040-\\u30ff\\s]+"));
             Collections.sort(kept, Comparator.comparingInt(l -> l.getBoundingBox() != null ? l.getBoundingBox().top : 0));
             StringBuilder sb = new StringBuilder();
             for (Text.Line l : kept) {

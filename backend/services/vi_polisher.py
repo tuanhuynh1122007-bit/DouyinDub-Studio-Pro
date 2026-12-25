@@ -80,15 +80,16 @@ TRANSLATION_STYLE_PRESETS: dict[str, dict[str, str]] = {
     },
 }
 
+# Phải là từ trọn nghĩa: chữ lẻ như 技, 術, 宗, 殿 có trong 技術, 手術, 宗教 nên video đời thường nào cũng dính.
+# Cùng danh sách với FANTASY_CUES trong frontend/src/mobile/mobileTranslator.js
 _FANTASY_CJK_CUES = (
-    "悟空", "哪吒", "杨戬", "山海", "神力", "灵果", "灵气", "灵贝", "妖市", "妖",
-    "魔染", "魔", "仙", "剑", "宗", "殿", "道友", "阁下", "在下", "本尊", "本座",
-    "陛下", "朕", "贫道", "贫僧", "老夫", "尔等", "师兄", "师姐", "师弟", "师妹",
-    "师父", "法宝", "丹药", "修炼", "突破", "境界", "异兽", "真火", "老祖", "前辈",
-    "蝼蚁", "妖孽", "天庭", "太上", "大圣", "道长", "施主", "封神",
-    # Japanese anime / fantasy / samurai cues
-    "侍", "魔王", "魔法", "貴様", "お前", "拙者", "殿", "勇者", "魔物", "妖精",
-    "忍者", "奥義", "技", "術", "姫", "陛下", "神様",
+    "悟空", "哪吒", "杨戬", "二郎神", "山海经", "封神", "西游", "天庭", "大圣", "太上老君", "修仙", "修炼",
+    "修真", "仙尊", "仙人", "仙子", "神仙", "魔尊", "魔族", "魔染", "妖市", "妖怪", "妖孽", "妖兽",
+    "异兽", "灵气", "灵石", "灵果", "灵贝", "神力", "真火", "丹药", "法宝", "渡劫", "宗门", "剑宗",
+    "老祖", "道友", "道长", "施主", "本尊", "本座", "本王", "老夫", "贫道", "贫僧", "尔等", "蝼蚁",
+    "阁下", "在下", "师兄", "师姐", "师弟", "师妹", "师尊", "徒儿", "陛下", "朕", "爱卿", "娘娘",
+    "江湖", "武林", "貴様", "拙者", "ござる", "魔王", "魔法", "勇者", "魔物", "妖精", "忍者", "奥義",
+    "武士", "殿下",
 )
 
 _FANTASY_VI_CUES = (
@@ -212,7 +213,7 @@ def detect_fantasy_context(title: str, context_note: str, segments: list[Segment
         + [(s.vi_text or "") for s in segments[:60]]
     )
     low = blob.lower()
-    if any(k in blob for k in _FANTASY_CJK_CUES):
+    if len({k for k in _FANTASY_CJK_CUES if k in blob}) >= 2:
         return True
     if any(k in low for k in _FANTASY_VI_CUES):
         return True

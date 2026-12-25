@@ -13,7 +13,7 @@ from deep_translator import GoogleTranslator, MyMemoryTranslator
 from config import load_settings
 from models.schemas import Segment, TranslationConfig
 from services.ja_en_polisher import polish_ja_en_segments
-from services.stt_service import detect_text_language, split_text_screen_safe
+from services.stt_service import detect_text_language, ja_breaks, split_text_screen_safe
 from services.vi_polisher import (
     CJK_COMMON_GLOSSARY,
     CJK_EXACT_UTILITY,
@@ -108,8 +108,9 @@ def _compute_segment_budget(
         max_u = max(ideal, max(2, round(rhythm_sec * 3.5)))
         unit_key = "words"
     elif tgt == "ja":
-        ideal = max(3, round(slot_sec * 6.6))
-        max_u = max(ideal, max(5, round(rhythm_sec * 8.2)))
+        # Đo trên 24 câu giọng Nhật của Edge: giây = 0.168 * số chữ + 0.14. max cho phép đọc nhanh tối đa 1.15x.
+        ideal = max(3, round((slot_sec - 0.14) / 0.168))
+        max_u = max(ideal, 5, round((rhythm_sec * 1.15 - 0.14) / 0.168))
         unit_key = "chars"
     elif tgt == "zh":
         ideal = max(2, round(slot_sec * 4.5))
@@ -223,7 +224,48 @@ JA_EXACT_UTILITY: dict[str, str] = {
     "何者だ": "Ngươi là ai?",
     "お前、何者だ？": "Ngươi là kẻ nào?",
     "お前何者だ": "Ngươi là kẻ nào?",
+    "嘘でしょ": "Đùa à?",
+    "本当だよ": "Thật mà.",
+    "またか": "Lại nữa à?",
+    "どうしよう": "Làm sao giờ?",
+    "はいはい": "Rồi, rồi.",
+    "気をつけてね": "Cẩn thận nhé.",
 }
+
+
+def _spoken_language(segments: list[Segment], fallback: str = "") -> str:
+    return detect_text_language(" ".join(s.source_text or "" for s in segments)) or fallback
+
+
+def _line_language(text: str, video_lang: str) -> str:
+    """Dòng toàn kanji như 大丈夫 nhìn riêng thì giống tiếng Trung, nên phải xét theo thứ tiếng của cả video."""
+    own = detect_text_language(text)
+    return video_lang if own is None or (own == "zh" and video_lang == "ja") else own
+
+
+def _source_guide(spoken: str, target_language: str) -> str:
+    """Luật riêng theo tiếng gốc, dùng chung cho mọi tiếng đích. Giống sourceGuide ở bản điện thoại."""
+    latin = target_language in ("vi", "en")
+    rules = (
+        "\nSay only what each line says: never add ideas, never skip a line, never move content to another id. "
+        "When one sentence runs over several lines, translate it as a whole, then share it out over those same ids in natural word order."
+        "\nFilm dialogue can be coarse, violent or intimate. Translate it faithfully at the same strength, in words people really say; "
+        "never censor with ***, soften, skip or comment on it."
+    )
+    if spoken == "ja":
+        rules += (
+            "\nThe source is Japanese. Subjects are often dropped: work out who speaks to whom from context, politeness level "
+            "and endings (よ, ね, ぞ, わ). Verbs and negation come last, so understand the full sentence before translating."
+        )
+        if latin:
+            rules += " Write Japanese names in romaji (田中 → Tanaka), never as Sino-Vietnamese readings."
+    elif spoken == "ko":
+        rules += "\nThe source is Korean. Subjects are often dropped: work them out from context and speech level."
+        if latin:
+            rules += " Write Korean names in Latin letters."
+    elif spoken == "zh" and target_language == "vi":
+        rules += "\nThe source is Chinese. Write Chinese names in Sino-Vietnamese (杨戬 → Dương Tiễn)."
+    return rules
 
 
 def _build_llm_system_prompt(
@@ -294,6 +336,12 @@ def _build_llm_system_prompt(
         f"- Danh từ chỉ người / đối tượng: \"{eff.person_noun}\" "
         f"(vd dùng \"{eff.person_noun} đó / {eff.person_noun} nào / những {eff.person_noun}\" khi phù hợp)"
     )
+    pronoun_rule = "3. Nhất quán xưng hô theo cấu hình sau (trừ khi ghi chú riêng từng dòng 'note' chỉ định khác):\n"
+    if st == "auto_smooth":
+        pronoun_rule = (
+            "3. Xưng hô: nhìn quan hệ và giọng điệu mà chọn (anh – em, cậu – tớ, bố – con, sếp – em, ta – ngươi trong phim cổ trang...), "
+            "mỗi cặp nhân vật giữ một kiểu từ đầu đến cuối. Không rõ quan hệ, hoặc người dùng đã chọn riêng, thì theo bảng này:\n"
+        )
     return (
         "Bạn là biên dịch viên và đạo diễn lồng tiếng phim / video ngắn Douyin chuyên nghiệp sang tiếng Việt.\n"
         "Yêu cầu BẮT BUỘC:\n"
@@ -305,7 +353,7 @@ def _build_llm_system_prompt(
         "Đọc cả đoạn để biết ai đang nói với ai rồi mới dịch. Mỗi dòng phải là câu người Việt nói thật: trọn ý, thêm từ đệm (à, nhé, đấy, chứ, thôi) khi hợp, "
         f"hỏi hay bảo người đối diện thì có gọi họ (vd 'Đổi máy mới à' nên là '{eff.second_person} đổi máy mới à?'), không cắt cụt thành mẩu chữ rời. "
         "Giữ đúng ý phủ định, con số và tên riêng.\n"
-        "3. Nhất quán xưng hô theo cấu hình sau (trừ khi ghi chú riêng từng dòng 'note' chỉ định khác):\n"
+        f"{pronoun_rule}"
         f"{pronoun_lines}\n"
         "4. Nếu một câu bị ngắt qua nhiều dòng liên tiếp, phải dịch liền mạch ngữ pháp giữa các dòng mà vẫn khớp độ dài từng dòng.\n"
         "5. Các dòng có \"translate\": false chỉ dùng để đọc ngữ cảnh, KHÔNG đưa vào JSON kết quả.\n"
@@ -376,8 +424,8 @@ def _build_llm_payload_with_neighbors(
             )
         return fallback_payload
 
-    lo = max(0, indices[0] - 2)
-    hi = min(len(all_segments) - 1, indices[-1] + 2)
+    lo = max(0, indices[0] - 6)
+    hi = min(len(all_segments) - 1, indices[-1] + 3)
     payload: list[dict] = []
     for i in range(lo, hi + 1):
         s = all_segments[i]
@@ -446,12 +494,8 @@ def _call_gemini_generate(api_key: str, preferred_model: str, contents: str, jso
             try:
                 resp = http_client.post(url, json=req_body)
                 if 200 <= resp.status_code < 300:
-                    parts = (
-                        resp.json()
-                        .get("candidates", [{}])[0]
-                        .get("content", {})
-                        .get("parts", [])
-                    )
+                    cand = (resp.json().get("candidates") or [{}])[0]
+                    parts = (cand.get("content") or {}).get("parts", [])
                     return "".join(p.get("text", "") for p in parts)
                 if resp.status_code == 404:
                     last_exc = RuntimeError(f"Gemini 404 on {model_id}")
@@ -490,6 +534,7 @@ def _translate_batch_gemini(
 ) -> dict[str, str]:
     payload = _build_llm_payload_with_neighbors(all_segments, batch, target_language=target_language)
     sys_prompt = _build_llm_system_prompt(eff, target_language=target_language, style_id=style_id)
+    sys_prompt += _source_guide(_spoken_language(all_segments), target_language)
     user_prompt = (
         f"Ngữ cảnh bổ sung: {eff.context_note or 'Video ngắn Douyin'}\n"
         f"Danh sách câu (chỉ dịch các mục có translate=true):\n"
@@ -516,6 +561,7 @@ def _translate_batch_openai(
 ) -> dict[str, str]:
     payload = _build_llm_payload_with_neighbors(all_segments, batch, target_language=target_language)
     sys_prompt = _build_llm_system_prompt(eff, target_language=target_language, style_id=style_id)
+    sys_prompt += _source_guide(_spoken_language(all_segments), target_language)
     endpoint = base_url.rstrip("/") + "/chat/completions"
     body = {
         "model": model_name or "gpt-4o-mini",
@@ -601,6 +647,9 @@ def _unmask_glossary_terms(text: str, tokens: dict[str, str]) -> str:
 
 
 def _has_untranslated_source(out_text: str, src_text: str, target_language: str) -> bool:
+    """Câu dịch hỏng: còn sót chữ gốc, che chữ bằng *** hoặc AI từ chối. Giống isBadTranslation ở bản điện thoại."""
+    if ("**" in out_text and "*" not in src_text) or re.search(r"không thể dịch|(?:can't|cannot) translate", out_text, re.IGNORECASE):
+        return True
     tgt = (target_language or "vi").lower()
     if tgt in ("ja", "zh"):
         # Japanese/Chinese outputs naturally contain CJK characters
@@ -638,6 +687,7 @@ def _clean_html_fragment(raw: str) -> str:
 def _lookup_exact_utility(clean_src: str, target_language: str) -> Optional[str]:
     if (target_language or "vi").lower() != "vi":
         return None
+    clean_src = clean_src.rstrip("。.！!、，, ")
     if clean_src in CJK_EXACT_UTILITY:
         return CJK_EXACT_UTILITY[clean_src]
     if clean_src in JA_EXACT_UTILITY:
@@ -702,7 +752,10 @@ def _translate_batch_google_free(
 
     tgt_lang = (target_language or "vi").lower()
     use_glossary = tgt_lang == "vi"
-    mapped_lang = _map_google_lang(source_language)
+    source_language = _spoken_language(all_segments, source_language)
+    # Báo sai thứ tiếng nguồn thì Google dịch bừa: lô lẫn nhiều thứ tiếng thì để Google tự nhận
+    langs = {_line_language(s.source_text, source_language) for s in non_empty}
+    mapped_lang = _map_google_lang(langs.pop() if len(langs) == 1 else "auto")
     id_to_full_idx = {s.id: i for i, s in enumerate(all_segments)}
 
     # Build groups preserving original segment index; include neighbor context for small single re-translates
@@ -862,7 +915,7 @@ def _translate_batch_mymemory(batch: list[Segment], source_language: str, target
     result: dict[str, str] = {}
     for seg in batch:
         src = _normalize_source_line(seg.source_text)
-        lang = detect_text_language(src) or source_language
+        lang = _line_language(src, source_language)
         if lang not in codes or lang == target_language:
             continue
         try:
@@ -998,18 +1051,19 @@ def translate_segments(
             log(f"Đang dịch {len(to_translate)} câu sang {tgt_lang.upper()} ({use_provider})...")
 
     translated_map: dict[str, str] = {}
-    used_google_fallback = False
+    machine_ids: set[str] = set()  # câu do máy dịch thường làm, cần làm mượt thêm
     batch_size = 50 if use_provider in ("gemini", "openai") else 25
     batches: list[tuple[int, list[Segment]]] = [
         (i // batch_size + 1, to_translate[i : i + batch_size])
         for i in range(0, len(to_translate), batch_size)
     ]
 
-    def _call_provider(provider: str, batch: list[Segment]) -> dict[str, str]:
+    def _call_provider(provider: str, batch: list[Segment], alone: bool = False) -> dict[str, str]:
         style_id = cfg.style or "auto_smooth"
+        around = batch if alone else segments
         if provider == "gemini":
             return _translate_batch_gemini(
-                segments,
+                around,
                 batch,
                 gemini_key,
                 settings.get("gemini_model") or "gemini-3.5-flash-lite",
@@ -1019,7 +1073,7 @@ def translate_segments(
             )
         if provider == "openai":
             return _translate_batch_openai(
-                segments,
+                around,
                 batch,
                 openai_url,
                 openai_key,
@@ -1029,7 +1083,7 @@ def translate_segments(
                 style_id=style_id,
             )
         if provider == "mymemory":
-            return _translate_batch_mymemory(batch, source_language, tgt_lang)
+            return _translate_batch_mymemory(batch, _spoken_language(segments, source_language), tgt_lang)
         g_kwargs = {"source_language": source_language}
         if tgt_lang != "vi":
             g_kwargs["target_language"] = tgt_lang
@@ -1037,49 +1091,71 @@ def translate_segments(
 
     working: set[str] = set()
 
-    def _process_one_batch(batch_num: int, batch: list[Segment]) -> tuple[int, dict[str, str], bool]:
+    def _process_one_batch(batch_num: int, batch: list[Segment]) -> tuple[int, dict[str, str], set[str]]:
         local_map: dict[str, str] = {}
-        local_fb = False
+        local_machine: set[str] = set()
         missing = batch
-        for provider in providers:
+        # AI bỏ sót hoặc dịch dở thì hỏi lại chính nó theo nhóm nhỏ dần, rồi mới tới nguồn kế tiếp. Một câu nhạy cảm bị chặn
+        # làm hỏng cả nhóm, kể cả khi chỉ nằm trong ngữ cảnh, nên lúc đó hỏi không kèm câu xung quanh.
+        steps: list[tuple[str, int, int]] = []
+        for p in providers:
+            sizes = [len(batch)]
+            if p in ("gemini", "openai"):
+                sizes += [15] + [n for n in (4, 1) if n < len(batch)]
+            steps += [(p, turn, n) for turn, n in enumerate(sizes)]
+        given_up: set[str] = set()
+        stuck = False
+        for step, (provider, turn, size) in enumerate(steps):
+            if provider in given_up or (size == 1 and len(batch) > 1 and len(missing) > 16):
+                continue
+            res = {}
             try:
-                res = _call_provider(provider, missing)
+                for i in range(0, len(missing), size):
+                    try:
+                        res.update(_call_provider(provider, missing[i : i + size], turn > 0 and (stuck or turn >= 2)))
+                    except ValueError:
+                        pass  # câu trả lời rỗng hoặc hỏng: chia nhỏ hỏi lại
             except Exception as exc:
-                res = {}
+                given_up.add(provider)
                 if log:
                     # Lỗi httpx có thể chứa URL kèm khóa API
                     reason = re.sub(r"key=[^&\s'\"]+", "key=***", str(exc))
                     log(f"Lô {batch_num}: {provider} lỗi ({reason}).")
-            got = {s.id: res[s.id] for s in missing if (res.get(s.id) or "").strip()}
+            got = {
+                s.id: res[s.id]
+                for s in missing
+                if (res.get(s.id) or "").strip() and not _has_untranslated_source(res[s.id], s.source_text, tgt_lang)
+            }
+            stuck = not got
+            if stuck and turn >= 2:
+                given_up.add(provider)
             local_map.update(got)
             if got:
                 working.add(provider)
             if got and provider in ("google_free", "mymemory"):
-                local_fb = True
+                local_machine.update(got)
             missing = [s for s in missing if s.id not in got]
             if not missing:
                 break
-            if log and provider != providers[-1]:
+            if log and step + 1 < len(steps):
                 log(f"Lô {batch_num}: {provider} thiếu {len(missing)}/{len(batch)} câu -> thử nguồn kế tiếp.")
         if log:
             log(f"Đã dịch xong lô {batch_num}/{len(batches)} ({len(local_map)}/{len(batch)} câu).")
-        return batch_num, local_map, local_fb
+        return batch_num, local_map, local_machine
 
     if len(batches) <= 1:
         for b_num, b_segs in batches:
-            _, b_map, b_fb = _process_one_batch(b_num, b_segs)
+            _, b_map, b_machine = _process_one_batch(b_num, b_segs)
             translated_map.update(b_map)
-            if b_fb:
-                used_google_fallback = True
+            machine_ids |= b_machine
     else:
         max_workers = min(4 if use_provider in ("gemini", "openai") else 3, len(batches))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futures = [pool.submit(_process_one_batch, b_num, b_segs) for b_num, b_segs in batches]
             for fut in as_completed(futures):
-                _, b_map, b_fb = fut.result()
+                _, b_map, b_machine = fut.result()
                 translated_map.update(b_map)
-                if b_fb:
-                    used_google_fallback = True
+                machine_ids |= b_machine
 
     if not translated_map:
         raise RuntimeError("Mọi nguồn dịch đều lỗi. Kiểm tra mạng và khóa API rồi thử lại.")
@@ -1098,7 +1174,6 @@ def translate_segments(
 
     # Always polish fluency + enforce consistent natural register for VI, JA, and EN
     translated_ids = {s.id for s in to_translate}
-    need_fluency = use_provider == "google_free" or used_google_fallback
     if tgt_lang == "vi":
         has_explicit_pronoun = bool(
             (cfg.style and cfg.style != "auto_smooth")
@@ -1107,23 +1182,25 @@ def translate_segments(
             or cfg.third_male.strip()
             or cfg.person_noun.strip()
         )
-        if need_fluency or has_explicit_pronoun:
-            updated, _ = polish_segment_list(
-                updated,
-                cfg=cfg,
-                title=title,
-                target_ids=translated_ids,
-                extra_context=context_note,
-                apply_fluency=need_fluency,
-            )
+        for ids, fluency in ((machine_ids, True), (translated_ids - machine_ids, False)):
+            if ids and (fluency or has_explicit_pronoun):
+                updated, _ = polish_segment_list(
+                    updated,
+                    cfg=cfg,
+                    title=title,
+                    target_ids=ids,
+                    extra_context=context_note,
+                    apply_fluency=fluency,
+                )
     elif tgt_lang in ("zh", "ja", "en"):
-        if need_fluency or (cfg.style and cfg.style != "auto_smooth"):
+        polish_ids = translated_ids if cfg.style and cfg.style != "auto_smooth" else machine_ids
+        if polish_ids:
             updated, _ = polish_ja_en_segments(
                 updated,
                 target_language=tgt_lang,
                 cfg=cfg,
                 title=title,
-                target_ids=translated_ids,
+                target_ids=polish_ids,
             )
 
     # Rhythm-Sync Tightening: rút gọn tự nhiên các cụm từ thừa khi câu dịch dài hơn khung phát âm thực tế
@@ -1210,6 +1287,17 @@ def _split_source_into_k(src_text: str, k: int) -> list[str]:
     if len(pieces) == k:
         return pieces
     if is_cjk:
+        spots = [
+            pos
+            for pos, _ in ja_breaks(clean)
+            if re.search(r"[\u3040-\u30ff]", clean) or re.search(r"[。！？；，、!?;,]$", clean[:pos])
+        ]
+        if len(spots) >= k - 1:
+            cuts = [0]
+            for i in range(1, k):
+                free = [p for at, p in enumerate(spots) if p > cuts[-1] and len(spots) - at >= k - i]
+                cuts.append(min(free, key=lambda p: abs(p - i * len(clean) / k)))
+            return [clean[c : (cuts + [len(clean)])[i + 1]].strip() for i, c in enumerate(cuts)]
         n = len(clean)
         return [clean[round(i * n / k) : max(round(i * n / k) + 1, round((i + 1) * n / k))].strip() for i in range(k)]
     words = clean.split()

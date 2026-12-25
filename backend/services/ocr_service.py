@@ -19,6 +19,7 @@ from models.schemas import BlurBox, Segment
 
 _OCR_ENGINES: dict[str, object] = {}
 PROBE_MIN, PROBE_MAX = 24, 48  # số khung hình mẫu để tìm vị trí phụ đề
+JA_PROBE = 10  # số khung hình xem thử có phải phụ đề Nhật không
 _JA_OCR_MODEL_DIR = Path(__file__).resolve().parent.parent / "models" / "ocr"
 
 
@@ -159,6 +160,26 @@ def _locate_caption_band(
     return _pick_caption_band(rows)
 
 
+def _captions_are_japanese(video_path: Path, project_w: int, project_h: int, duration: float) -> bool:
+    """Bộ đọc chữ Trung bỏ rơi kana, nên video Nhật để ngôn ngữ "tự động" sẽ ra chữ rác. Xem thử vài khung bằng bộ Nhật.
+    Đọc chữ Trung bằng bộ Nhật đôi khi ra vài kana lẻ, nên hiragana phải chiếm tỉ lệ đáng kể."""
+    if not (_JA_OCR_MODEL_DIR / "japan_PP-OCRv4_rec_infer.onnx").exists():
+        return False
+    ocr = _get_ocr_engine("ja")
+    k = 640 / max(project_w, project_h, 1)
+    w, h = max(16, int(project_w * k) // 2 * 2), max(16, int(project_h * k) // 2 * 2)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        frames = list(pool.map(lambda i: _grab_probe_frame(video_path, duration * (i + 0.5) / JA_PROBE, w, h), range(JA_PROBE)))
+    text = ""
+    for frame in frames:
+        if frame is not None:
+            text += "".join(str(t) for _, t, conf in ocr(frame, use_cls=False)[0] or [] if float(conf) >= 0.6)
+        kana = len(re.findall(r"[\u3041-\u3096]", text))
+        if kana >= 12 and kana >= 0.2 * len(re.findall(r"[\u3041-\u30ff\u4e00-\u9fff]", text)):
+            return True
+    return False
+
+
 def _compute_glyph_contour(gray_patch: np.ndarray, rgb_patch: Optional[np.ndarray] = None) -> np.ndarray:
     grad_k = np.ones((3, 3), np.uint8)
     luma_grad = cv2.morphologyEx(gray_patch, cv2.MORPH_GRADIENT, grad_k) > 50
@@ -290,8 +311,10 @@ def extract_ocr_subtitles(
         raise FileNotFoundError("Không tìm thấy video nguồn.")
 
     lang_norm = (language or "zh").lower()
-    ocr = _get_ocr_engine(lang_norm)
     dur_val = float(duration or 0.0)
+    if lang_norm.startswith(("zh", "auto")) and _captions_are_japanese(video_path, project_w, project_h, dur_val):
+        lang_norm = "ja"
+    ocr = _get_ocr_engine(lang_norm)
     if fast_hybrid:
         # In Hybrid Audio+OCR, 5ms vocal bounds come from Audio DSP; OCR only matches CJK glyphs!
         if dur_val > 900.0:

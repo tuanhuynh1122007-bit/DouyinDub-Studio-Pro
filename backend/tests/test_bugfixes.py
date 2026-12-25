@@ -804,7 +804,7 @@ def test_ocr_stops_early_without_caption_only_when_allowed(monkeypatch, tiny_vid
     monkeypatch.setattr(ocr_service, "_get_ocr_engine", lambda lang: lambda img, **k: (calls.append(1), (None, None))[1])
     assert _ocr(tiny_video, skip_if_no_caption=True) == []
     probe_only = len(calls)
-    assert probe_only == ocr_service.PROBE_MIN
+    assert probe_only == ocr_service.PROBE_MIN + ocr_service.JA_PROBE
     assert _ocr(tiny_video) == []
     assert len(calls) > 2 * probe_only  # chế độ chỉ OCR vẫn phải quét hết
 
@@ -1083,3 +1083,157 @@ def test_whisper_echo_of_its_own_prompt_is_not_a_line():
     rows = _lines("a", [(0, 1, "请准确添加标点符号。"), (1, 2, "对话"), (2, 3, "我们走吧，请准确添加")])
     assert [s.id for s in stt_service._drop_prompt_echo(rows, prompt)] == ["a2", "a3"]
     assert stt_service._drop_prompt_echo(rows, None) == rows
+
+
+# ---------------------------------------------------------------------------
+# Tiếng Nhật
+# ---------------------------------------------------------------------------
+def test_japanese_lines_are_never_cut_inside_a_word():
+    def cut(text, end=6.0):
+        seg = Segment(id="a", index=1, start=0, end=end, source_text=text)
+        return [s.source_text for s in stt_service.split_long_source_segments([seg])]
+
+    assert cut("もしかしてあの人が持って行ったんじゃないかと思うんだけど") == ["もしかしてあの人が持って行ったんじゃないかと思うんだけど"]
+    assert cut("昨日の夜からずっと雨が降っていたから今日の試合はたぶん中止になると思うんだけどどうかな") == [
+        "昨日の夜からずっと雨が降っていたから",
+        "今日の試合はたぶん中止になると思うんだけどどうかな",
+    ]
+    assert cut("他万万没想到眼前这个看似普通的少年竟然就是当年威震三界的人")[1].startswith("竟然")  # tiếng Trung như cũ
+
+
+def test_everyday_words_do_not_turn_a_video_into_a_costume_drama():
+    def fantasy(*lines):
+        return vi_polisher.detect_fantasy_context("", "", _lines("a", [(i, i + 1, t) for i, t in enumerate(lines)]))
+
+    assert not fantasy("今日の天気はいいね", "この技術はすごい", "手術は成功した", "お前、どこ行くの", "前辈，手机突破一万了", "宗教")
+    assert fantasy("本座今日便要渡劫", "师尊，弟子愿往")
+
+
+def test_heard_words_stay_when_the_text_on_screen_says_something_else():
+    heard = _lines("a", [(0, 2, "傘を見ませんでしたか"), (3, 6, "田中さんはもう帰りましたよ"), (7, 9, "明日また来ます")])
+    shown = _lines("o", [(0, 2, "新発売中キャンペーン"), (3, 4.5, "你有没有看到"), (4.5, 6, "那把红色的伞"), (7, 9, "明日、また来ます！")])
+    out = stt_service.align_audio_with_ocr_segments(heard, shown)
+    assert [s.source_text for s in out] == ["傘を見ませんでしたか", "田中さんはもう帰りましたよ", "明日、また来ます！"]
+
+
+def test_translation_asks_the_ai_again_and_polishes_only_machine_lines(monkeypatch):
+    monkeypatch.setattr(translator, "load_settings", lambda: {"translation_provider": "gemini", "gemini_api_key": "k"})
+    asked, polished = [], []
+    replies = iter([{"a": "Tanaka về rồi.", "b": "Tớ 本当 không thấy"}, {"b": "Tớ thật sự không thấy."}, {}])
+
+    def gemini(all_segments, batch, *args, **kwargs):
+        asked.append([s.id for s in batch])
+        return next(replies)
+
+    monkeypatch.setattr(translator, "_translate_batch_gemini", gemini)
+    monkeypatch.setattr(translator, "_translate_batch_google_free", lambda *a, **k: {"c": "Không sao"})
+    monkeypatch.setattr(translator, "_condense_overbudget_llm", lambda *a: {})
+    monkeypatch.setattr(translator, "polish_segment_list", lambda segs, target_ids, **k: (polished.append(target_ids), (segs, 0))[1])
+    segs = _lines("x", [(0, 3, "田中さんはもう帰りました"), (3.2, 6, "本当に見てないんだ"), (6.2, 9, "大丈夫")])
+    for s, i in zip(segs, "abc"):
+        s.id = i
+    out = translator.translate_segments(segs, source_language="zh")
+    assert asked == [["a", "b", "c"], ["b", "c"], ["c"]]
+    assert [s.vi_text for s in out] == ["Tanaka về rồi.", "Tớ thật sự không thấy.", "Không sao"]
+    assert polished == [{"c"}]
+
+
+def test_google_is_told_the_real_source_language(monkeypatch):
+    seen = []
+
+    def gtx(text, client, src_lang="auto", target_language="vi"):
+        seen.append(src_lang)
+        return text.replace("大丈夫", "Không sao").replace("もう帰りましょう", "Về thôi")
+
+    monkeypatch.setattr(translator, "_google_gtx_translate_text", gtx)
+    segs = _lines("a", [(0, 3, "大丈夫"), (3, 6, "もう帰りましょう")])
+    eff = vi_polisher.resolve_effective_pronouns(TranslationConfig(), segments=segs)
+    translator._translate_batch_google_free(segs, segs, eff, source_language="zh")
+    assert seen and set(seen) == {"ja"}
+
+
+def test_japanese_line_budget_follows_the_measured_voice_speed():
+    segs = _lines("a", [(0, 3, "x"), (3, 4, "y")])
+    b = translator._compute_segment_budget(segs[0], segs[1], "ja")
+    assert (b["ideal"], b["max"]) == (17, 20)
+
+
+def test_source_guide_is_added_to_the_prompt_for_japanese(monkeypatch):
+    sent = []
+    monkeypatch.setattr(translator, "_call_gemini_generate", lambda **k: sent.append(k["contents"]) or "[]")
+    segs = _lines("a", [(0, 3, "田中さんはもう帰りました")])
+    eff = vi_polisher.resolve_effective_pronouns(TranslationConfig(), segments=segs)
+    translator._translate_batch_gemini(segs, segs, "k", "m", eff)
+    assert "source is Japanese" in sent[0] and "romaji" in sent[0]
+
+
+def test_auto_language_reads_japanese_captions_with_the_japanese_reader(monkeypatch, tiny_video):
+    asked = []
+
+    def engine(lang):
+        asked.append(lang)
+        text = "今日はどこへ行くのかな" if lang == "ja" else "今日行"
+        return lambda img, **k: ([[[[0, 0], [1, 0], [1, 1], [0, 1]], text, 0.9]], None)
+
+    monkeypatch.setattr(ocr_service, "_get_ocr_engine", engine)
+    monkeypatch.setattr(ocr_service, "_locate_caption_band", lambda *a: (None, 0, False))
+    _ocr(tiny_video, skip_if_no_caption=True)
+    assert asked == ["ja", "ja"]  # một lần xem thử, một lần để quét
+
+
+# ---------------------------------------------------------------------------
+# Lời nhạy cảm bị Gemini chặn
+# ---------------------------------------------------------------------------
+def test_one_blocked_line_does_not_spoil_the_translation_of_the_others(monkeypatch):
+    monkeypatch.setattr(translator, "load_settings", lambda: {"translation_provider": "gemini", "gemini_api_key": "k"})
+    asked, to_google = [], []
+
+    def generate(contents, **kwargs):
+        asked.append(contents)
+        if "禁句" in contents:
+            return ""  # Gemini chặn thì trả về rỗng
+        rows = json.loads(contents[contents.index("[{", contents.index("Danh sách câu")) :])
+        return json.dumps([{"id": r["id"], "vi_text": f"Câu {r['id'][1:]} đây"} for r in rows if r["translate"]])
+
+    def google(all_segments, batch, *args, **kwargs):
+        to_google.extend(s.id for s in batch)
+        return {s.id: "Câu nóng" for s in batch}
+
+    monkeypatch.setattr(translator, "_call_gemini_generate", generate)
+    monkeypatch.setattr(translator, "_translate_batch_google_free", google)
+    segs = _lines("s", [(i * 3, i * 3 + 2.8, "禁句" if i == 12 else f"第{i}句话") for i in range(30)])
+    out = translator.translate_segments(segs, source_language="zh")
+    assert to_google == ["s13"]
+    assert [s.vi_text for s in out] == ["Câu nóng" if s.id == "s13" else f"Câu {s.id[1:]} đây" for s in out]
+    assert "never censor" in asked[0] and len(asked) <= 20
+    assert translator._has_untranslated_source("Đồ ***", "混蛋", "vi")
+
+
+def test_blocked_clip_is_left_to_whisper_and_the_others_keep_their_words(monkeypatch, tmp_path):
+    islands = [(i * 3.0, i * 3.0 + 1.5) for i in range(20)]
+    calls = []
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *exc): return False
+
+        def post(self, url, json=None):
+            clips = [p["inlineData"]["data"] for p in json["contents"][0]["parts"] if "inlineData" in p]
+            calls.append(len(clips))
+            rows = [{"idx": i, "text": "你好啊"} for i in range(len(clips))]
+            ok = {"candidates": [{"content": {"parts": [{"text": __import__("json").dumps(rows)}]}}]}
+            body = {"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}} if bad in clips else ok
+            return SimpleNamespace(status_code=200, text="", json=lambda: body)
+
+    adts = bytes(range(256)) * 4
+    monkeypatch.setattr(stt_service.httpx, "Client", Client)
+    monkeypatch.setattr(stt_service, "_encode_adts_aac_16k", lambda *a: adts)
+    monkeypatch.setattr(stt_service, "_parse_adts_frames", lambda b: [(i, 1) for i in range(1000)])
+    first = int((21.0 - 0.08) / (1024 / 16000))
+    last = int(np.ceil((22.5 + 0.16) / (1024 / 16000))) + 1
+    bad = __import__("base64").b64encode(adts[first:last]).decode()
+    got, missed, _ = stt_service._try_gemini_adts_batch_stt(
+        tmp_path / "a.wav", tmp_path / "a.aac", islands, "zh", {"gemini_api_key": "k"})
+    assert missed == [7] and len(got) == 19
+    assert len(calls) <= 10

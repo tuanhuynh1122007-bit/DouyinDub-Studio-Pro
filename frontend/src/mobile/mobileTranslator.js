@@ -8,8 +8,10 @@
 import { encodeWav16BitMono, uint8ToBase64 } from './audioDsp.js'
 
 const PUNCT_STRIP_RE = /[\s。、．，,！？!?…・「」『』（）()【】[\]—\-~～:：;；"'`]+/g
-const FANTASY_HINTS_RE =
-  /(선|仙|魔|神|妖|尊|帝|宗|剑|刀|道|灵|魂|修|劫|丹|阵|法|皇|王|圣|殿|宫|天|界|悟空|哪吒|二郎|师父|师兄|徒儿|老夫|本座|贫道|施主)/i
+// Phải là từ trọn nghĩa: chữ lẻ như 天, 道, 法, 王 có trong 今天, 知道, 办法 nên video đời thường nào cũng dính.
+// Cùng danh sách với _FANTASY_CJK_CUES trong backend/services/vi_polisher.py
+const FANTASY_CUES =
+  /悟空|哪吒|杨戬|二郎神|山海经|封神|西游|天庭|大圣|太上老君|修仙|修炼|修真|仙尊|仙人|仙子|神仙|魔尊|魔族|魔染|妖市|妖怪|妖孽|妖兽|异兽|灵气|灵石|灵果|灵贝|神力|真火|丹药|法宝|渡劫|宗门|剑宗|老祖|道友|道长|施主|本尊|本座|本王|老夫|贫道|贫僧|尔等|蝼蚁|阁下|在下|师兄|师姐|师弟|师妹|师尊|徒儿|陛下|朕|爱卿|娘娘|江湖|武林|貴様|拙者|ござる|魔王|魔法|勇者|魔物|妖精|忍者|奥義|武士|殿下/g
 
 const CJK_EXACT_UTILITY = {
   二哥: 'Nhị ca',
@@ -30,6 +32,74 @@ const CJK_EXACT_UTILITY = {
   谢谢: 'Cảm ơn',
   对不起: 'Xin lỗi',
   没关系: 'Không sao',
+}
+
+// Cùng bảng với JA_EXACT_UTILITY trong backend/services/translator.py
+const JA_EXACT_UTILITY = {
+  ありがとう: 'Cảm ơn',
+  ありがとうございます: 'Cảm ơn rất nhiều',
+  こんにちは: 'Xin chào',
+  おはよう: 'Chào buổi sáng',
+  こんばんは: 'Chào buổi tối',
+  ごめん: 'Xin lỗi',
+  ごめんなさい: 'Xin lỗi nhé',
+  すみません: 'Xin lỗi',
+  大丈夫: 'Không sao đâu',
+  '大丈夫？': 'Không sao chứ?',
+  やめて: 'Dừng lại!',
+  くそっ: 'Chết tiệt!',
+  くそ: 'Chết tiệt!',
+  なるほど: 'Ra là vậy',
+  待って: 'Đợi đã!',
+  行くぞ: 'Đi thôi!',
+  行こう: 'Đi nào!',
+  まさか: 'Không thể nào!',
+  '何？': 'Cái gì?',
+  何だ: 'Chuyện gì vậy?',
+  うん: 'Ừ',
+  はい: 'Vâng',
+  いいえ: 'Không',
+  わかった: 'Hiểu rồi',
+  わかりました: 'Rõ rồi',
+  ふざけるな: 'Đừng có giỡn mặt!',
+  やめてくれ: 'Dừng lại đi!',
+  逃げるぞ: 'Chạy thôi!',
+  諦めるな: 'Đừng bỏ cuộc!',
+  気をつけろ: 'Coi chừng!',
+  すごい: 'Đỉnh thật!',
+  まじか: 'Thật hả?!',
+  マジか: 'Thật hả?!',
+  嘘だろ: 'Đùa chắc?!',
+  本当か: 'Thật sao?',
+  任せろ: 'Cứ giao cho ta!',
+  俺に任せろ: 'Cứ để ta lo!',
+  どうした: 'Sao vậy?',
+  どうする: 'Giờ sao đây?',
+  待て: 'Khoan đã!',
+  おい: 'Này!',
+  おいおい: 'Này này!',
+  バカ: 'Đồ ngốc!',
+  馬鹿: 'Đồ ngốc!',
+  ちくしょう: 'Chết tiệt!',
+  しょうがない: 'Đành chịu thôi',
+  仕方ない: 'Hết cách rồi',
+  もちろん: 'Đương nhiên rồi',
+  了解: 'Rõ!',
+  確かに: 'Đúng thật',
+  やっぱり: 'Quả nhiên mà',
+  なるほどね: 'Ra là thế',
+  よかった: 'May quá!',
+  まずい: 'Gay rồi!',
+  やばい: 'Tiêu rồi!',
+  何者だ: 'Ngươi là ai?',
+  'お前、何者だ？': 'Ngươi là kẻ nào?',
+  お前何者だ: 'Ngươi là kẻ nào?',
+  嘘でしょ: 'Đùa à?',
+  本当だよ: 'Thật mà.',
+  またか: 'Lại nữa à?',
+  どうしよう: 'Làm sao giờ?',
+  はいはい: 'Rồi, rồi.',
+  気をつけてね: 'Cẩn thận nhé.',
 }
 
 const VI_STYLE_DEFAULTS = {
@@ -90,7 +160,7 @@ export function resolveEffectivePronounsMobile(cfg = {}, title = '', segments = 
     .slice(0, 30)
     .map((s) => s.source_text || '')
     .join(' ')}`
-  const detectedFantasy = FANTASY_HINTS_RE.test(sampleText)
+  const detectedFantasy = new Set(sampleText.match(FANTASY_CUES)).size >= 2
   let baseKey = cfg.style || 'auto_smooth'
   if (baseKey === 'auto_smooth' || baseKey === 'custom') {
     baseKey = detectedFantasy ? 'xuanhuan' : 'modern_natural'
@@ -142,8 +212,9 @@ export function computeSegmentBudget(seg, nextSeg, targetLanguage = 'vi') {
     return { slotSec, gapAfter, ideal, max: Math.max(ideal, Math.max(2, Math.round(rhythmSec * 3.5))), unitKey: 'words' }
   }
   if (tgt === 'ja') {
-    const ideal = Math.max(3, Math.round(slotSec * 6.6))
-    return { slotSec, gapAfter, ideal, max: Math.max(ideal, Math.max(5, Math.round(rhythmSec * 8.2))), unitKey: 'chars' }
+    // Cùng công thức với backend: giây = 0.168 * số chữ + 0.14
+    const ideal = Math.max(3, Math.round((slotSec - 0.14) / 0.168))
+    return { slotSec, gapAfter, ideal, max: Math.max(ideal, 5, Math.round((rhythmSec * 1.15 - 0.14) / 0.168)), unitKey: 'chars' }
   }
   if (tgt === 'zh') {
     const ideal = Math.max(2, Math.round(slotSec * 4.5))
@@ -315,9 +386,22 @@ function extractJsonArray(raw) {
   const end = text.lastIndexOf(']')
   if (start >= 0 && end > start) {
     const sub = text.slice(start, end + 1)
-    const arr = JSON.parse(sub)
-    if (Array.isArray(arr)) return arr
+    try {
+      const arr = JSON.parse(sub)
+      if (Array.isArray(arr)) return arr
+    } catch {
+      // nhặt từng mục ở dưới
+    }
   }
+  // Câu trả lời bị cụt hoặc hỏng một mục: giữ các mục còn nguyên, phần thiếu sẽ được hỏi lại
+  const items = (text.match(/\{[^{}]*\}/g) || []).flatMap((one) => {
+    try {
+      return [JSON.parse(one)]
+    } catch {
+      return []
+    }
+  })
+  if (items.length) return items
   throw new Error('Không phân tích được JSON kết quả dịch.')
 }
 
@@ -490,7 +574,25 @@ const VI_EN_BREAK_WORDS = new Set([
   'nhưng', 'mà', 'vì', 'nên', 'rồi', 'khi', 'nếu', 'để', 'thì', 'và', 'còn', 'hoặc', 'bởi',
   'and', 'but', 'so', 'because', 'when', 'while', 'if', 'that', 'which', 'before', 'after', 'until',
 ])
-const CJK_BREAK_TOKENS = ['但是', '不过', '因为', '所以', '如果', '虽然', '而且', '然后', '可是', '竟然', '却', 'から', 'けど', 'しかし', 'そして']
+const CJK_BREAK_TOKENS = ['但是', '不过', '因为', '所以', '如果', '虽然', '而且', '然后', '可是', '竟然', '却']
+const KANA_RE = /[\u3040-\u30ff]/
+
+/**
+ * Những chỗ cắt được mà không đứt giữa từ tiếng Nhật: sau dấu câu (0), sau đuôi vế câu (1), sau trợ từ (2),
+ * luôn với điều kiện chữ kế tiếp là kanji hoặc katakana. Trả về [[vị trí, hạng]].
+ */
+function jaBreaks(text) {
+  const out = []
+  for (let i = 1; i < text.length; i++) {
+    if (/[。！？!?、，,…」』）]/.test(text[i])) continue
+    const before = text.slice(0, i)
+    if (/[。！？!?、，,…]$/.test(before)) out.push([i, 0])
+    else if (!/[\u4e00-\u9fff\u30a1-\u30fa]/.test(text[i])) continue
+    else if (/(?:けど|けれど|から|ので|のに|たら|なら|れば|って|し|て|が|ね|よ)$/.test(before)) out.push([i, 1])
+    else if (/[はをにでともへや]$/.test(before)) out.push([i, 2])
+  }
+  return out
+}
 
 const VI_EN_COMPOUND_PREFIX = new Set(['vậy', 'thế', 'nhưng', 'cho', 'bởi', 'mặc', 'dù', 'ngay', 'chẳng'])
 
@@ -532,6 +634,18 @@ function splitRunOnClause(clauseText, targetUnits, hardMaxUnits, isCjk) {
       ...splitRunOnClause(left, targetUnits, hardMaxUnits, false),
       ...splitRunOnClause(right, targetUnits, hardMaxUnits, false),
     ]
+  }
+
+  if (KANA_RE.test(clean)) {
+    const mid = clean.length / 2
+    const cost = ([pos, rank]) => Math.abs(pos - mid) + 2 * rank
+    const [best] = jaBreaks(clean)
+      .filter(([pos]) => pos >= clean.length * 0.25 && pos <= clean.length * 0.75)
+      .sort((a, b) => cost(a) - cost(b))
+    if (!best) return [clean] // thà dài một chút còn hơn đứt giữa từ
+    return [clean.slice(0, best[0]), clean.slice(best[0])].flatMap((part) =>
+      splitRunOnClause(part, targetUnits, hardMaxUnits, true)
+    )
   }
 
   // CJK run-on clause without punctuation
@@ -612,6 +726,20 @@ function splitSourceRoughlyIntoK(srcText, k) {
   const pieces =
     clean.match(/[^。！？；，、.!?;:—–]+[。！？；，、.!?;:—–]*/g)?.map((x) => x.trim()).filter(Boolean) || [clean]
   if (pieces.length === k) return pieces
+  const spots = isCjk
+    ? KANA_RE.test(clean)
+      ? jaBreaks(clean).map(([pos]) => pos)
+      : [...clean.matchAll(/[。！？；，、!?;,](?![。！？；，、!?;,]|$)/g)].map((m) => m.index + 1)
+    : []
+  if (spots.length >= k - 1) {
+    const cuts = [0]
+    for (let i = 1; i < k; i++) {
+      const want = (i * clean.length) / k
+      const free = spots.filter((pos, at) => pos > cuts[i - 1] && spots.length - at >= k - i)
+      cuts.push(free.sort((a, b) => Math.abs(a - want) - Math.abs(b - want))[0])
+    }
+    return cuts.map((from, i) => clean.slice(from, cuts[i + 1]).trim())
+  }
   if (isCjk) {
     const chars = Array.from(clean)
     const out = []
@@ -650,6 +778,35 @@ function collapseClausesToMaxCount(clauses, maxCount, isCjk) {
   return list
 }
 
+/**
+ * Tiếng Nhật để động từ và phủ định ở cuối câu: câu bị bộ dò giọng chặt đôi mà dịch từng nửa thì sai nghĩa.
+ * Nối lại khi nửa đầu còn dang dở và hai nửa sát nhau.
+ */
+export function joinBrokenJapaneseMobile(segments = []) {
+  const out = []
+  for (const seg of segments) {
+    const prev = out[out.length - 1]
+    const text = String(seg.source_text || '').trim()
+    if (
+      prev &&
+      KANA_RE.test(prev.source_text + text) &&
+      prev.gender === seg.gender &&
+      seg.start - prev.end <= 0.35 &&
+      seg.end - prev.start <= 6.5 &&
+      bareText(prev.source_text + text).length <= 34 &&
+      (seg.start - prev.end <= 0.03
+        ? !/[。！？!?]$/.test(prev.source_text)
+        : /(?:[、，はがをにへ]|なくて|たら|なら|れば|ので)$/.test(prev.source_text))
+    ) {
+      prev.source_text += text
+      prev.end = seg.end
+    } else {
+      out.push({ ...seg, source_text: text })
+    }
+  }
+  return out
+}
+
 export function splitLongSourceSegmentsMobile(segments = []) {
   if (!Array.isArray(segments) || segments.length === 0) return segments
   const out = []
@@ -657,8 +814,10 @@ export function splitLongSourceSegmentsMobile(segments = []) {
     const src = String(seg.source_text || '').trim()
     const dur = Math.max(0.2, (seg.end || 0) - (seg.start || 0))
     const isCjk = CJK_DETECT_RE.test(src)
-    const targetUnits = isCjk ? 13 : 10
-    const hardMaxUnits = isCjk ? 19 : 14
+    // Cùng một ý, tiếng Nhật cần gấp rưỡi số chữ của tiếng Trung
+    const isJa = KANA_RE.test(src)
+    const targetUnits = isJa ? 22 : isCjk ? 13 : 10
+    const hardMaxUnits = isJa ? 34 : isCjk ? 19 : 14
     const maxAllowedParts = Math.max(1, Math.floor((dur + 0.02) / 0.55))
 
     if (!src || maxAllowedParts <= 1) {
@@ -830,6 +989,77 @@ function describeSttError(err) {
   return `${why} (${msg.slice(0, 90)})`
 }
 
+/** Gom các đoạn thành lô, mỗi lô tối đa `maxClips` đoạn và `maxSec` giây. */
+function packClips(clips, maxClips, maxSec) {
+  const batches = []
+  let sec = Infinity
+  for (const c of clips) {
+    const dur = Math.max(0.2, (c.end || 0) - (c.start || 0))
+    if (sec + dur > maxSec || batches[batches.length - 1].length >= maxClips) {
+      batches.push([])
+      sec = 0
+    }
+    batches[batches.length - 1].push(c)
+    sec += dur
+  }
+  return batches
+}
+
+/**
+ * Đoạn không ra lời thường là mảnh của một câu bị nhạc cắt rời, nghe riêng thì không ai hiểu.
+ * Gom các đoạn sát nhau có mảnh như vậy thành cụm để nghe lại cả câu; quá 5 giây thì tách ở khoảng lặng dài nhất.
+ */
+export function brokenSentences(islands, heardStarts) {
+  const gap = (list, i) => list[i].start - list[i - 1].end
+  const fit = (list) => {
+    if (list.length < 2 || list[list.length - 1].end - list[0].start <= 5) return [list]
+    let cut = 1
+    for (let i = 2; i < list.length; i++) if (gap(list, i) > gap(list, cut)) cut = i
+    return [...fit(list.slice(0, cut)), ...fit(list.slice(cut))]
+  }
+  // Câu đã nghe trọn thì để yên, trừ khi mảnh dính liền vào nó
+  const whole = (isl) => heardStarts.has(isl.start) && isl.end - isl.start >= 2
+  const chains = []
+  let voice = null
+  for (const isl of [...islands].sort((a, b) => a.start - b.start)) {
+    const last = chains[chains.length - 1]
+    const own = isl.faint || !heardStarts.has(isl.start) ? null : isl.gender // giọng của mảnh mờ đo không chắc
+    const prev = last?.[last.length - 1]
+    const reach = prev && (whole(prev) || whole(isl)) ? 0.15 : 0.7
+    if (prev && isl.start - prev.end <= reach && !(own && voice && own !== voice)) {
+      last.push(isl)
+      voice = own || voice
+    } else {
+      chains.push([isl])
+      voice = own
+    }
+  }
+  return chains.flatMap(fit).filter((list) => {
+    const mute = list.filter((isl) => !heardStarts.has(isl.start))
+    return list.length > 1 ? mute.length > 0 : mute.some((isl) => !isl.faint && isl.end - isl.start >= 0.45)
+  })
+}
+
+/**
+ * Lượt nghe phụ lấy cả những đoạn gần như chỉ có nhạc, nên phải lọc lời bịa: quá dày hay quá thưa so với thời lượng,
+ * khác thứ tiếng của video, lặp đi lặp lại, hoặc chép lại câu ngay cạnh.
+ */
+export function believableFaint(faint, main) {
+  const lang = detectTextLanguage(main.map((s) => s.source_text).join(' '))
+  const times = new Map()
+  for (const s of faint) times.set(bareText(s.source_text), (times.get(bareText(s.source_text)) || 0) + 1)
+  return faint.filter((s) => {
+    const text = bareText(s.source_text)
+    const own = detectTextLanguage(s.source_text)
+    const dur = s.end - s.start
+    if (text.length < 2 || times.get(text) >= 3 || isTooDense(s)) return false
+    if (lang && own !== lang && !(lang === 'ja' && own === 'zh')) return false
+    if (dur > 2.5 && text.length < 0.8 * dur) return false
+    const near = main.filter((m) => m.start < s.end + 1.5 && m.end > s.start - 1.5)
+    return !near.some((m) => sharedChars(text, bareText(m.source_text)) >= 0.8 * text.length)
+  })
+}
+
 /** Hơn 12 chữ Hán mỗi giây là nhanh hơn người nói được. */
 function isTooDense(seg) {
   const units = (String(seg.source_text || '').match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length
@@ -840,7 +1070,7 @@ function isTooDense(seg) {
 export const bareText = (text) => String(text || '').replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase()
 
 /** Số chữ chung theo đúng thứ tự (dãy con chung dài nhất). */
-function sharedChars(a, b) {
+export function sharedChars(a, b) {
   let row = new Array(b.length + 1).fill(0)
   for (const ch of a) {
     const next = [0]
@@ -893,6 +1123,89 @@ export function captionsFirst(audioSegs, ocrSegs) {
   return out
 }
 
+export function alignAudioWithOcrMobile(audioSegs, ocrSegs) {
+  if (!ocrSegs || !ocrSegs.length) return audioSegs
+  if (!audioSegs || !audioSegs.length) return ocrSegs
+
+  // Chữ trên hình có thể là tiêu đề, logo hoặc phụ đề tiếng khác: chỉ thay lời nghe được khi hai bên giống nhau
+  const sameWords = (ocr, aSeg) => {
+    const shown = ocr.map((o) => bareText(o.source_text)).join('')
+    const heard = bareText(aSeg.source_text)
+    return sharedChars(shown, heard) >= 0.5 * Math.min(shown.length, heard.length)
+  }
+  const usedOcr = new Set()
+  const trusted = captionsMatchSpeech(audioSegs, ocrSegs)
+  const fused = trusted ? captionsFirst(audioSegs, ocrSegs) : []
+
+  for (const aSeg of trusted ? [] : audioSegs) {
+    const aDur = Math.max(0.18, aSeg.end - aSeg.start)
+    const strong = []
+    for (const oSeg of ocrSegs) {
+      if (usedOcr.has(oSeg.id)) continue
+      const ov = Math.min(aSeg.end + 0.12, oSeg.end) - Math.max(aSeg.start - 0.12, oSeg.start)
+      if (ov <= 0.14) continue
+      const oDur = Math.max(0.18, oSeg.end - oSeg.start)
+      if (ov / oDur >= 0.42 || ov / aDur >= 0.48) {
+        strong.push(oSeg)
+      }
+    }
+    strong.sort((x, y) => x.start - y.start)
+
+    if (strong.length === 1) {
+      const oSeg = strong[0]
+      const aNorm = bareText(aSeg.source_text)
+      const oNorm = bareText(oSeg.source_text)
+      const ratio = oNorm.length / Math.max(1, aNorm.length)
+      const copy = { ...aSeg }
+      if (oNorm && ratio >= 0.50 && ratio <= 1.85 && sameWords([oSeg], aSeg)) {
+        copy.source_text = String(oSeg.source_text || '').trim()
+        usedOcr.add(oSeg.id)
+      }
+      fused.push(copy)
+    } else if (strong.length >= 2 && strong.length <= 4 && sameWords(strong, aSeg)) {
+      let curS = aSeg.start
+      for (let i = 0; i < strong.length; i++) {
+        const oSeg = strong[i]
+        usedOcr.add(oSeg.id)
+        const isLast = i === strong.length - 1
+        let segE = aSeg.end
+        if (!isLast) {
+          const nxtO = strong[i + 1]
+          const rawB = 0.5 * (oSeg.end + nxtO.start)
+          const minB = curS + 0.20
+          const maxB = Math.max(minB, aSeg.end - 0.20 * (strong.length - 1 - i))
+          segE = Number(Math.max(minB, Math.min(maxB, rawB)).toFixed(3))
+        }
+        fused.push({
+          ...aSeg,
+          id: Math.random().toString(36).slice(2, 10),
+          start: Number(curS.toFixed(3)),
+          end: Number(Math.max(curS + 0.18, segE).toFixed(3)),
+          source_text: String(oSeg.source_text || aSeg.source_text || '').trim(),
+          vi_text: '',
+        })
+        curS = Number((segE + 0.02).toFixed(3))
+      }
+    } else {
+      fused.push({ ...aSeg })
+    }
+  }
+
+  fused.sort((a, b) => a.start - b.start || a.end - b.end)
+  const cleaned = []
+  for (const s of fused) {
+    if (!String(s.source_text || '').trim()) continue
+    const sc = { ...s }
+    if (cleaned.length > 0 && sc.start < cleaned[cleaned.length - 1].end + 0.015) {
+      sc.start = Number((cleaned[cleaned.length - 1].end + 0.02).toFixed(3))
+      sc.end = Number(Math.max(sc.start + 0.18, sc.end).toFixed(3))
+    }
+    sc.index = cleaned.length + 1
+    cleaned.push(sc)
+  }
+  return cleaned
+}
+
 export async function transcribeIslandsMobile({
   pcm16k = null,
   loadFallbackPcm = null,
@@ -921,7 +1234,12 @@ export async function transcribeIslandsMobile({
     })
   }
 
+  // Đoạn `faint`: tiếng nhỏ dưới nhạc, chỉ Gemini mới phân biệt được lời với nhạc nên không đưa cho Whisper
+  const faintIslands = islands.filter((isl) => isl.faint)
+  islands = islands.filter((isl) => !isl.faint)
   let failedIslands = [...islands]
+  let givenUp = 0 // số đoạn bỏ luôn, vẫn phải báo cho người dùng
+  let whisperAnyway = false
   const geminiSegments = []
   let sttError = null
   // Khóa sai, bị từ chối hoặc hết lượt trong ngày: thử lại hay chia nhỏ lô đều vô ích
@@ -935,32 +1253,33 @@ export async function transcribeIslandsMobile({
   if (geminiKey) {
     const validIslands = islands.filter((isl) => (isl.end - isl.start) >= 0.16)
     const useNativeAacBatch = typeof nativeGeminiAudioBatch === 'function'
-    const batchSize = useNativeAacBatch ? Math.max(10, Math.min(56, Math.ceil(validIslands.length / 4))) : 18
+    // Lô càng dài Gemini càng dễ bỏ đoạn hoặc lệch số; chỉ video rất dài mới cần lô lớn để đỡ tốn lượt gọi
+    const maxClips = validIslands.length >= 240 ? 56 : 28
+    const batchSize = useNativeAacBatch ? Math.max(10, Math.min(maxClips, Math.ceil(validIslands.length / 4))) : 18
     const maxBatchAudioSec = useNativeAacBatch ? 120 : 70
-    const batches = []
-    let curBatch = []
-    let curAudioSec = 0
-    for (const isl of validIslands) {
-      const dur = Math.max(0.2, (isl.end || 0) - (isl.start || 0))
-      if (curBatch.length > 0 && (curBatch.length >= batchSize || curAudioSec + dur > maxBatchAudioSec)) {
-        batches.push(curBatch)
-        curBatch = []
-        curAudioSec = 0
-      }
-      curBatch.push(isl)
-      curAudioSec += dur
-    }
-    if (curBatch.length > 0) batches.push(curBatch)
+    const batches = [
+      ...packClips(validIslands, batchSize, maxBatchAudioSec),
+      ...packClips(faintIslands, batchSize, maxBatchAudioSec),
+    ]
 
     const promptHeader =
       `Transcribe EVERY numbered audio clip VERBATIM in its ORIGINAL spoken language (${language === 'auto' ? 'detect it' : `probably ${language}, but follow the audio`}).\n` +
       '- Do NOT translate into another language. Do NOT invent or summarize words.\n' +
+      '- Use the normal script of that language: Japanese in kanji + kana, Korean in Hangul. Never romaji, pinyin or another language.\n' +
+      '- Write only the words heard INSIDE each clip, never words of the clip before or after it. A clip may stop mid-sentence: write just that part, without a final full stop.\n' +
+      '- Return one item for EVERY idx, also when "text" is "".\n' +
+      '- Write swearing and intimate words exactly as spoken: never censor them, never use ***.\n' +
       '- Keep short spoken interjections accurate (e.g. 啊, 嗯, 好的, 二哥, はい, yeah).\n' +
       '- Clips are consecutive lines from the same speaker/video so keep character names & terms consistent.\n' +
       '- If a clip contains ONLY background music/SFX/silence with NO human voice, set "text" to "".\n' +
       'Return ONLY a valid JSON array: [{"idx": 0, "text": "..."}].'
 
+    const faintPrompt =
+      promptHeader +
+      '\nThese clips are mostly background music or noise. Write text ONLY where you clearly hear a person talking; for singing, music, noise or doubt "text" must be "". Never guess.'
+
     const transcribeChunkGroup = async (chunkIslands) => {
+      const promptText = chunkIslands[0]?.faint ? faintPrompt : promptHeader
       const statusCb = (statusMsg) =>
         onProgress?.(
           Math.min(76, Math.round(22 + (completedBatches / Math.max(1, batches.length)) * 54)),
@@ -974,14 +1293,14 @@ export async function transcribeIslandsMobile({
           (modelId) =>
             nativeGeminiAudioBatch({
               modelId,
-              promptText: promptHeader,
+              promptText,
               slices: chunkIslands.map((c) => ({ start: c.start, end: c.end })),
             }),
           statusCb
         )
       } else {
         const wavB64List = await getWavBase64List(chunkIslands)
-        const parts = [{ text: promptHeader }]
+        const parts = [{ text: promptText }]
         chunkIslands.forEach((isl, localIdx) => {
           const dur = Math.max(0.2, (isl.end || 0) - (isl.start || 0)).toFixed(1)
           parts.push({ text: `Clip idx=${localIdx} (${dur}s):` })
@@ -1029,12 +1348,17 @@ export async function transcribeIslandsMobile({
 
     const batchResults = new Array(batches.length)
     const unrecoveredIslands = []
+    const blocked = new Set() // Gemini không chịu trả lời riêng các đoạn này (thường do lời nhạy cảm)
+    let halvings = 40
     let completedBatches = 0
     const baseConcurrency = Math.min(4, batches.length)
     let anySucceeded = false
     let succeededBatches = 0
     let seen429 = false
     let offline = false // cả lượt thử đầu không tới được Gemini: chạy tiếp các lô còn lại chỉ tốn hàng chục phút
+
+    // Gemini có trả lời nhưng rỗng hoặc hỏng: bị chặn hoặc bị cụt, không phải mất mạng
+    const isNoAnswer = (err) => /JSON/.test(String(err?.message)) && !/HTTP \d/.test(String(err?.message))
 
     const runBatchIsolated = async (chunkIslands) => {
       try {
@@ -1043,30 +1367,38 @@ export async function transcribeIslandsMobile({
         succeededBatches++
         return res
       } catch (err) {
-        sttError = err
         if (isRateLimit(err)) seen429 = true
-        if (!anySucceeded && !/HTTP \d/.test(String(err?.message))) offline = true
+        if (chunkIslands[0]?.faint && validIslands.length) return [] // nghe thêm được thì tốt, không được thì thôi
+        sttError = err
+        if (!anySucceeded && !/HTTP \d/.test(String(err?.message)) && !isNoAnswer(err)) offline = true
         // Không chia đôi lô khi gặp HTTP 429 (tránh nhân đôi số request và kéo dài thời gian chờ);
         // chỉ chia đôi khi lỗi JSON/cụt câu/5xx để nghe kỹ lại từng nửa.
-        if (chunkIslands.length > 6 && !isFatal(err) && !isRateLimit(err) && !offline) {
-          const mid = Math.ceil(chunkIslands.length / 2)
-          const res = []
-          try {
-            res.push(...(await transcribeChunkGroup(chunkIslands.slice(0, mid))))
-          } catch {
-            unrecoveredIslands.push(...chunkIslands.slice(0, mid))
-          }
-          try {
-            res.push(...(await transcribeChunkGroup(chunkIslands.slice(mid))))
-          } catch {
-            unrecoveredIslands.push(...chunkIslands.slice(mid))
-          }
-          return res
-        }
+        return listenInHalves(chunkIslands, err, true)
+      }
+    }
+
+    // Một đoạn bị chặn làm hỏng câu trả lời của cả lô: chia đôi dần tới khi chỉ còn đúng đoạn đó, các đoạn khác vẫn có lời
+    const listenInHalves = async (clips, err, first = false) => {
+      const noAnswer = isNoAnswer(err)
+      const splittable = noAnswer ? clips.length > 1 : first && clips.length > 6
+      if (!splittable || halvings-- <= 0 || isFatal(err) || isRateLimit(err) || offline) {
         console.warn('Gemini audio batch isolated fallback:', err)
-        unrecoveredIslands.push(...chunkIslands)
+        unrecoveredIslands.push(...clips)
+        if (noAnswer && clips.length === 1) blocked.add(clips[0].start)
         return []
       }
+      const mid = Math.ceil(clips.length / 2)
+      const res = []
+      for (const half of [clips.slice(0, mid), clips.slice(mid)]) {
+        try {
+          res.push(...(await transcribeChunkGroup(half)))
+          anySucceeded = true
+        } catch (halfErr) {
+          if (isRateLimit(halfErr)) seen429 = true
+          res.push(...(await listenInHalves(half, halfErr)))
+        }
+      }
+      return res
     }
 
     // Hàng đợi chung tự động chia việc (work-stealing) + tự nâng 4 -> 6 luồng HTTP/2 trên video dài khi mạng mượt
@@ -1083,7 +1415,7 @@ export async function transcribeIslandsMobile({
         const bIdx = nextBatchIdx++
         if (bIdx >= batches.length) break
         if (shouldAbortRemaining()) {
-          unrecoveredIslands.push(...batches[bIdx])
+          if (!batches[bIdx][0].faint) unrecoveredIslands.push(...batches[bIdx])
         } else {
           batchResults[bIdx] = await runBatchIsolated(batches[bIdx])
           if (
@@ -1105,7 +1437,7 @@ export async function transcribeIslandsMobile({
         doneClipsTotal += batches[bIdx].length
         onProgress?.(
           Math.round(22 + (completedBatches / batches.length) * 56),
-          `Đang nghe AI Turbo AAC 16kHz (${doneClipsTotal}/${validIslands.length} cụm thoại)...`
+          `Đang nghe AI Turbo AAC 16kHz (${doneClipsTotal}/${validIslands.length + faintIslands.length} cụm thoại)...`
         )
       }
     }
@@ -1117,11 +1449,42 @@ export async function transcribeIslandsMobile({
       const snapshot = workerPromises.splice(0, workerPromises.length)
       await Promise.all(snapshot)
     }
-    geminiSegments.push(...batchResults.flat().filter(Boolean))
+    const heard = batchResults.flat().filter(Boolean)
+    const faintHeard = heard.filter((s) => s.faint)
+    geminiSegments.push(...heard.filter((s) => !s.faint))
+
+    geminiSegments.push(...believableFaint(faintHeard, geminiSegments).map(({ faint: _faint, ...seg }) => seg))
+
+    // Lô chạy xong mà vẫn có đoạn trống: nghe lại cả cụm quanh nó, theo nhóm nhỏ vì nhiều đoạn một lúc Gemini hay bỏ sót
+    const failedStarts = new Set(unrecoveredIslands.map((s) => s.start))
+    const heardStarts = new Set(geminiSegments.map((s) => s.start))
+    const windows = brokenSentences([...validIslands, ...faintIslands].filter((isl) => !failedStarts.has(isl.start)), heardStarts)
+      .slice(0, 96)
+      .map((parts) => {
+        const { faint: _faint, ...first } = parts.find((p) => heardStarts.has(p.start)) || parts.find((p) => !p.faint) || parts[0]
+        return { ...first, start: parts[0].start, end: parts[parts.length - 1].end }
+      })
+    if (geminiSegments.length > 0 && windows.length > 0 && !isFatal(sttError) && !isDailyQuota(sttError)) {
+      onProgress?.(79, `Đang nghe kỹ lại ${windows.length} chỗ chưa rõ lời...`)
+      const groups = packClips(windows, 8, 40)
+      for (let i = 0; i < groups.length; i += 4) {
+        const again = (await Promise.all(groups.slice(i, i + 4).map((g) => transcribeChunkGroup(g).catch(() => [])))).flat()
+        if (!again.length) break // cả lượt đều trống thì đúng là nhạc
+        for (const seg of again) {
+          const inside = geminiSegments.filter((s) => s.start >= seg.start - 0.01 && s.end <= seg.end + 0.01)
+          const old = bareText(inside.map((s) => s.source_text).join(''))
+          const now = bareText(seg.source_text)
+          // Chỉ thay khi nghe thêm được chữ mà vẫn giữ những gì đã nghe
+          if (now.length < old.length + 2 || sharedChars(old, now) < 0.6 * old.length || isTooDense(seg)) continue
+          for (const s of inside) geminiSegments.splice(geminiSegments.indexOf(s), 1)
+          geminiSegments.push(seg)
+        }
+      }
+    }
 
     // Recovery pass: gom tối đa 48 cụm / 105s thoại (ít request hơn hẳn 24 cụm -> đỡ dính 429),
     // có cập nhật % thực từng lô, và dừng NGAY nếu hết lượt trong ngày / lỗi mạng / lượt 1 không cứu được cụm nào.
-    let stillMissing = unrecoveredIslands
+    let stillMissing = unrecoveredIslands.filter((s) => !blocked.has(s.start))
     for (let pass = 1; pass <= 2 && stillMissing.length > 0 && geminiSegments.length > 0 && !isFatal(sttError) && !isDailyQuota(sttError); pass++) {
       const basePct = 78 + pass * 3 // pass 1: 81%, pass 2: 84%
       onProgress?.(
@@ -1132,20 +1495,7 @@ export async function transcribeIslandsMobile({
       await new Promise((r) => setTimeout(r, 1500 * pass))
       const recMaxClips = useNativeAacBatch ? 48 : 16
       const recMaxAudioSec = useNativeAacBatch ? 105 : 65
-      const recBatches = []
-      let rCur = []
-      let rSec = 0
-      for (const isl of stillMissing) {
-        const d = Math.max(0.2, (isl.end || 0) - (isl.start || 0))
-        if (rCur.length > 0 && (rCur.length >= recMaxClips || rSec + d > recMaxAudioSec)) {
-          recBatches.push(rCur)
-          rCur = []
-          rSec = 0
-        }
-        rCur.push(isl)
-        rSec += d
-      }
-      if (rCur.length > 0) recBatches.push(rCur)
+      const recBatches = packClips(stillMissing, recMaxClips, recMaxAudioSec)
 
       const nextMissing = []
       const recWorkers = Math.min(3, recBatches.length)
@@ -1197,17 +1547,22 @@ export async function transcribeIslandsMobile({
         )
       }
     }
+    const refused = unrecoveredIslands.filter((s) => blocked.has(s.start))
+    whisperAnyway = refused.length > 0
     failedIslands = stillMissing
     // If Gemini succeeded on >= 92% of clips, don't force a 75MB WASM download for a few pure-noise clips
     if (geminiSegments.length > 0 && failedIslands.length <= Math.max(2, Math.floor(validIslands.length * 0.08))) {
+      givenUp = failedIslands.length
       failedIslands = []
     }
     // Trên video dài, nếu còn sót > 30 cụm do hết quota Gemini thì báo cảnh báo ngay thay vì
     // tự bắt điện thoại chạy whisper-tiny 30-50 phút với độ chính xác thấp hơn.
     if (geminiSegments.length > 0 && failedIslands.length > 30) {
-      onMissing?.(failedIslands.length)
+      givenUp = failedIslands.length
       failedIslands = []
     }
+    // Đoạn bị chặn chắc chắn có lời: bộ nghe trên máy không kiểm duyệt nên giao cho nó
+    failedIslands = [...failedIslands, ...refused].sort((a, b) => a.start - b.start)
   }
 
   // Tier 2 (Zero-Key Free or Lazy Fallback for remaining failed clips): On-Device Whisper ONNX
@@ -1261,12 +1616,29 @@ export async function transcribeIslandsMobile({
   let unrecoveredAfterWhisper = failedIslands.length
   // Có khóa mà Gemini hỏng hẳn (khóa sai, hết lượt, mất mạng) thì báo lỗi ngay ở dưới,
   // không lẳng lặng bắt điện thoại chạy Whisper cho cả video
-  if (failedIslands.length > 0 && (!geminiKey || geminiSegments.length > 0)) {
+  if (failedIslands.length > 0 && (!geminiKey || geminiSegments.length > 0 || whisperAnyway)) {
     try {
       onProgress?.(failedIslands.length < islands.length ? 84 : 24, 'Đang chạy bộ nghe giọng Whisper trực tiếp trên thiết bị...')
       const asr = await getOnDeviceWhisperPipeline((msg) => onProgress?.(failedIslands.length < islands.length ? 85 : 26, msg))
       const langMap = { zh: 'chinese', ja: 'japanese', en: 'english', ko: 'korean' }
-      const whisperLang = langMap[language] || undefined
+      let spoken = detectTextLanguage(geminiSegments.map((s) => s.source_text).join(' ')) || (langMap[language] ? language : null)
+      if (!spoken) {
+        // Ghép vài đoạn đầu cho đủ một cửa sổ 30 giây của Whisper rồi đoán một lần
+        const parts = []
+        let samples = 0
+        for (let i = 0; i < Math.min(CLIP_CHUNK, failedIslands.length) && samples < sr * 24; i++) {
+          parts.push(await readClip(i))
+          samples += parts[i].length
+        }
+        const joined = new Float32Array(samples)
+        let at = 0
+        for (const p of parts) {
+          joined.set(p, at)
+          at += p.length
+        }
+        spoken = (await asr(joined, { detect: true })).text
+      }
+      const whisperLang = langMap[spoken]
 
       for (let i = 0; i < failedIslands.length; i++) {
         const isl = failedIslands[i]
@@ -1279,7 +1651,7 @@ export async function transcribeIslandsMobile({
           slice.length < sr * 0.16
             ? null
             : await asr(slice, {
-                ...(whisperLang ? { language: whisperLang } : {}),
+                language: whisperLang,
                 task: 'transcribe',
               })
         unrecoveredAfterWhisper--
@@ -1300,17 +1672,18 @@ export async function transcribeIslandsMobile({
       if (!geminiSegments.length) throw whisperErr
     }
   }
-  if (unrecoveredAfterWhisper > 0 && geminiSegments.length > 0) {
-    onMissing?.(unrecoveredAfterWhisper)
+  if (givenUp + unrecoveredAfterWhisper > 0 && geminiSegments.length > 0) {
+    onMissing?.(givenUp + unrecoveredAfterWhisper)
   }
 
   const all = [...geminiSegments, ...fallbackSegments]
   if (!all.length && sttError) throw new Error(describeSttError(sttError))
   all.sort((a, b) => a.start - b.start)
-  all.forEach((s, idx) => {
+  const joined = joinBrokenJapaneseMobile(all)
+  joined.forEach((s, idx) => {
     s.index = idx + 1
   })
-  return all
+  return joined
 }
 
 // ---------------------------------------------------------------------------
@@ -1337,16 +1710,31 @@ async function fetchGoogleGtxSafe(nativeHttp, url, body, maxAttempts = 4) {
     } catch {
       // retry transient network / 429 HTML response
     }
-    await new Promise((r) => setTimeout(r, 900 * (attempt + 1) + Math.round(Math.random() * 400)))
+    if (attempt + 1 < maxAttempts) await new Promise((r) => setTimeout(r, 900 * (attempt + 1) + Math.round(Math.random() * 400)))
   }
   return null
+}
+
+/** Dòng toàn kanji như 大丈夫 nhìn riêng thì giống tiếng Trung, nên phải xét theo thứ tiếng của cả video. */
+function lineLanguage(text, videoLang) {
+  const own = detectTextLanguage(text)
+  return !own || (own === 'zh' && videoLang === 'ja') ? videoLang : own
+}
+
+/** Câu dịch hỏng: còn sót chữ gốc, trả lại nguyên câu gốc, che chữ bằng *** hoặc AI từ chối. */
+export function isBadTranslation(out, src, tgt) {
+  if (!String(out || '').trim()) return true
+  if (/\*{2,}/.test(out) && !src.includes('*')) return true // bị che chữ
+  if (/không thể dịch|(?:can't|cannot) translate/i.test(out)) return true // AI từ chối
+  if (tgt === 'vi' || tgt === 'en') return CJK_DETECT_RE.test(out)
+  if (tgt === 'zh') return KANA_RE.test(out)
+  return bareText(out).length >= 5 && bareText(out) === bareText(src) && detectTextLanguage(src) !== tgt
 }
 
 async function translateGoogleGtxMobile(nativeHttp, segments, targetIds, eff, sourceLang, targetLang) {
   const tlMap = { vi: 'vi', zh: 'zh-CN', ja: 'ja', en: 'en' }
   const slMap = { zh: 'zh-CN', ja: 'ja', en: 'en', ko: 'ko', auto: 'auto' }
   const tl = tlMap[targetLang] || 'vi'
-  const sl = slMap[sourceLang] || 'auto'
 
   const targets = segments.filter(
     (s) => (!targetIds || targetIds.has(s.id)) && String(s.source_text || '').trim()
@@ -1358,15 +1746,19 @@ async function translateGoogleGtxMobile(nativeHttp, segments, targetIds, eff, so
     const sub = targets.slice(i, i + chunkSize)
     const pending = []
     for (const seg of sub) {
-      const clean = String(seg.source_text || '').trim()
-      if (targetLang === 'vi' && CJK_EXACT_UTILITY[clean]) {
-        outMap[seg.id] = CJK_EXACT_UTILITY[clean]
+      const clean = String(seg.source_text || '').trim().replace(/[。.！!、，,]+$/, '')
+      const known = targetLang === 'vi' && { zh: CJK_EXACT_UTILITY, ja: JA_EXACT_UTILITY }[sourceLang]?.[clean]
+      if (known) {
+        outMap[seg.id] = known
       } else {
         pending.push(seg)
       }
     }
     if (pending.length === 0) continue
 
+    // Báo sai thứ tiếng nguồn thì Google dịch bừa: lô lẫn nhiều thứ tiếng thì để Google tự nhận
+    const langs = new Set(pending.map((s) => lineLanguage(s.source_text, sourceLang)))
+    const sl = (langs.size === 1 && slMap[[...langs][0]]) || 'auto'
     const spanLines = pending
       .map((s, idx) => `<span data-i="${idx}">${String(s.source_text || '').trim()}</span>`)
       .join('\n')
@@ -1374,19 +1766,18 @@ async function translateGoogleGtxMobile(nativeHttp, segments, targetIds, eff, so
     const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&dt=t`
 
     const data = await fetchGoogleGtxSafe(nativeHttp, url, body, 4)
-    if (data) {
-      const joined = Array.isArray(data?.[0])
-        ? data[0].map((part) => (Array.isArray(part) ? part[0] || '' : '')).join('')
-        : ''
+    if (!data) return outMap // Google đang chặn: trả phần đã dịch, nguồn kế tiếp lo các câu còn thiếu
+    const joined = Array.isArray(data?.[0])
+      ? data[0].map((part) => (Array.isArray(part) ? part[0] || '' : '')).join('')
+      : ''
 
-      const re = /<span[^>]*data-i=["']?(\d+)["']?[^>]*>([\s\S]*?)<\/span>/gi
-      let m
-      while ((m = re.exec(joined)) !== null) {
-        const idx = Number(m[1])
-        const val = String(m[2] || '').replace(/<[^>]+>/g, '').trim()
-        if (pending[idx] && val) {
-          outMap[pending[idx].id] = val
-        }
+    const re = /<span[^>]*data-i=["']?(\d+)["']?[^>]*>([\s\S]*?)<\/span>/gi
+    let m
+    while ((m = re.exec(joined)) !== null) {
+      const idx = Number(m[1])
+      const val = String(m[2] || '').replace(/<[^>]+>/g, '').trim()
+      if (pending[idx] && !isBadTranslation(val, pending[idx].source_text, targetLang)) {
+        outMap[pending[idx].id] = val
       }
     }
 
@@ -1402,7 +1793,7 @@ async function translateGoogleGtxMobile(nativeHttp, segments, targetIds, eff, so
         const sTxt = Array.isArray(sData?.[0])
           ? sData[0].map((part) => (Array.isArray(part) ? part[0] || '' : '')).join('')
           : ''
-        if (sTxt.trim()) {
+        if (!isBadTranslation(sTxt, seg.source_text, targetLang)) {
           outMap[seg.id] = sTxt.trim()
         }
       }
@@ -1417,7 +1808,7 @@ async function translateMyMemoryMobile(nativeHttp, segs, sourceLanguage, target)
   const out = {}
   for (const seg of segs) {
     const src = String(seg.source_text || '').trim()
-    const lang = detectTextLanguage(src) || sourceLanguage
+    const lang = lineLanguage(src, sourceLanguage)
     if (!src || !codes[lang] || !codes[target] || lang === target) continue
     try {
       const r = await nativeHttp({
@@ -1463,6 +1854,7 @@ export async function translateSegmentsMobile({
     (s) => (!targetSet || targetSet.has(s.id)) && String(s.source_text || '').trim()
   )
   if (!targets.length) return segments
+  const spoken = detectTextLanguage(segments.map((s) => s.source_text || '').join(' ')) || sourceLanguage
 
   const pref = (settings.translation_provider || 'auto').trim()
   const geminiKey = (settings.gemini_api_key || '').trim()
@@ -1476,8 +1868,20 @@ export async function translateSegmentsMobile({
     else if (openaiKey) useProvider = 'openai'
   }
 
+  // Như bản máy tính: để "Tự động" thì tin cách xưng hô AI chọn theo ngữ cảnh, chỉ ép khi người dùng đã chọn kiểu
+  const cfg = translationConfig || {}
+  const forcePronouns = Boolean(
+    (cfg.style && cfg.style !== 'auto_smooth') || cfg.first_person || cfg.second_person || cfg.third_male || cfg.person_noun
+  )
+
   const translatedMap = {}
-  let usedGoogleFallback = useProvider === 'google_free'
+  const viaGoogle = new Set() // câu do máy dịch thường làm, cần làm mượt thêm
+  const useGoogle = async (lines) => {
+    const got = await translateGoogleGtxMobile(nativeHttp, lines, null, eff, spoken, tgt).catch(() => ({}))
+    Object.assign(translatedMap, got)
+    Object.keys(got).forEach((id) => viaGoogle.add(id))
+  }
+  let condense = null
 
   if (useProvider === 'gemini' || useProvider === 'openai') {
     const segIdxMap = new Map(segments.map((s, idx) => [s.id, idx]))
@@ -1489,13 +1893,27 @@ export async function translateSegmentsMobile({
     }
 
     const pronounGuide =
-      tgt === 'vi'
+      tgt === 'vi' && !forcePronouns
+        ? `Xưng hô: nhìn quan hệ và giọng điệu mà chọn (anh – em, cậu – tớ, bố – con, sếp – em, ta – ngươi trong phim cổ trang...), mỗi cặp nhân vật giữ một kiểu từ đầu đến cuối. Không rõ quan hệ thì dùng "${eff.first_person}" – "${eff.second_person}", ngôi 3 "${eff.third_male}/${eff.third_female}".`
+        : tgt === 'vi'
         ? `Xưng hô bắt buộc: ngôi 1 "${eff.first_person}" (nhiều người: "${eff.first_plural}"), ngôi 2 "${eff.second_person}" (nhiều người: "${eff.second_plural}"), ngôi 3 "${eff.third_male}/${eff.third_female}", chỉ người "${eff.person_noun}".`
         : `Natural spoken dubbing style (${translationConfig?.style || 'auto_smooth'}).`
     const naturalGuide =
       tgt === 'vi'
         ? `Đọc cả đoạn để biết ai đang nói với ai rồi mới dịch. Mỗi dòng phải là câu người Việt nói thật: trọn ý, thêm từ đệm (à, nhé, đấy, chứ, thôi) khi hợp, hỏi hay bảo người đối diện thì có gọi họ (vd 'Đổi máy mới à' nên là '${eff.second_person} đổi máy mới à?'), không cắt cụt thành mẩu chữ rời, không dịch từng chữ. Giữ đúng ý phủ định, con số và tên riêng.`
-        : 'Read the whole passage first so every line stays natural and complete.'
+        : tgt === 'ja'
+          ? 'Read the whole passage first. Write the Japanese people really speak in films: drop あなた/私は unless needed, choose です・ます or plain form by relationship and keep it, use natural endings (よ, ね, の, だろ), avoid 〜することができます and other textbook phrasing. Chinese names keep their kanji, other foreign names go in katakana.'
+          : 'Read the whole passage first so every line stays natural and complete.'
+    const sourceGuide =
+      {
+        ja: `The source is Japanese. Subjects are often dropped: work out who speaks to whom from context, politeness level and endings (よ, ね, ぞ, わ). Verbs and negation come last, so understand the full sentence before translating. ${
+          tgt === 'vi' || tgt === 'en' ? 'Write Japanese names in romaji (田中 → Tanaka), never as Sino-Vietnamese readings.' : ''
+        }`,
+        ko: `The source is Korean. Subjects are often dropped: work them out from context and speech level. ${
+          tgt === 'vi' || tgt === 'en' ? 'Write Korean names in Latin letters.' : ''
+        }`,
+        zh: tgt === 'vi' ? 'The source is Chinese. Write Chinese names in Sino-Vietnamese (杨戬 → Dương Tiễn).' : 'The source is Chinese.',
+      }[spoken] || ''
 
     const cardCapHint =
       tgt === 'zh' || tgt === 'ja'
@@ -1536,12 +1954,22 @@ export async function translateSegmentsMobile({
         { temperature: 0.25, responseMimeType: 'application/json' }
       )
 
-    const translateOneBatch = async (batch) => {
+    const askProviders = async (prompt) => {
+      const [first, second] = useProvider === 'gemini' ? [callGeminiPrompt, callOpenAiPrompt] : [callOpenAiPrompt, callGeminiPrompt]
+      try {
+        return await first(prompt)
+      } catch (err) {
+        if (useProvider === 'gemini' ? canCrossFallbackOpenAi : geminiKey) return second(prompt)
+        throw err
+      }
+    }
+
+    const askBatch = async (batch, alone = false) => {
       const batchIdSet = new Set(batch.map((s) => s.id))
       const firstGlobalIdx = segIdxMap.get(batch[0].id) ?? 0
       const lastGlobalIdx = segIdxMap.get(batch[batch.length - 1].id) ?? firstGlobalIdx
-      const lo = Math.max(0, firstGlobalIdx - 2)
-      const hi = Math.min(segments.length - 1, lastGlobalIdx + 2)
+      const lo = alone ? firstGlobalIdx : Math.max(0, firstGlobalIdx - 6)
+      const hi = alone ? lastGlobalIdx : Math.min(segments.length - 1, lastGlobalIdx + 3)
 
       // Compact payload cuts input tokens by ~52% for faster prefill & response!
       const payload = []
@@ -1557,7 +1985,7 @@ export async function translateSegmentsMobile({
           translate: isTarget,
         }
         if (isTarget) {
-          item.id = s.id
+          item.id = gi // số thứ tự: AI hay chép sai mã chữ ngẫu nhiên
           item.ideal = bgt.ideal
           item.max = bgt.max
         }
@@ -1572,59 +2000,76 @@ export async function translateSegmentsMobile({
         `3. Natural spoken cinema dialogue, zero stiff machine translation. Items with "translate":false are context-only; DO NOT output them.\n` +
         `4. ${pronounGuide}\n` +
         `5. ${naturalGuide}\n` +
+        `6. Say only what the line says: never add ideas, never skip a line, never move content to another id. When one sentence runs over several lines, translate it as a whole, then share it out over those same ids in natural word order.\n` +
+        `7. Film dialogue can be coarse, violent or intimate. Translate it faithfully at the same strength, in words people really say; never censor with ***, soften, skip or comment on it.\n` +
+        (sourceGuide ? `8. ${sourceGuide}\n` : '') +
         `Context: ${eff.context_note}\n` +
-        `Return ONLY a JSON array for translate=true items: [{"id":"...","vi_text":"..."}]\n` +
+        `Return ONLY a JSON array for translate=true items: [{"id":0,"vi_text":"..."}]\n` +
         `Items:\n${JSON.stringify(payload)}`
 
+      const raw = await askProviders(prompt)
+      anyAiSucceeded = true
+      let items = []
       try {
-        if (aiOffline) throw new Error('offline')
-        let rawText = ''
-        if (useProvider === 'gemini') {
-          try {
-            rawText = await callGeminiPrompt(prompt)
-          } catch (gemErr) {
-            if (canCrossFallbackOpenAi) {
-              rawText = await callOpenAiPrompt(prompt)
-            } else {
-              throw gemErr
-            }
-          }
-        } else {
-          try {
-            rawText = await callOpenAiPrompt(prompt)
-          } catch (oaErr) {
-            if (geminiKey) {
-              rawText = await callGeminiPrompt(prompt)
-            } else {
-              throw oaErr
-            }
-          }
-        }
-        anyAiSucceeded = true
-        const arr = extractJsonArray(rawText)
-        const batchOut = {}
-        for (const it of arr) {
-          if (it?.id && it?.vi_text) batchOut[String(it.id)] = String(it.vi_text).trim()
-        }
-        Object.assign(translatedMap, batchOut)
-
-        const missing = batch.filter((s) => !batchOut[s.id])
-        if (missing.length > 0) {
-          usedGoogleFallback = true
-          const fb = await translateGoogleGtxMobile(nativeHttp, missing, null, eff, sourceLanguage, tgt).catch(() => ({}))
-          Object.assign(translatedMap, fb)
-        }
-      } catch (err) {
-        if (!anyAiSucceeded && !/HTTP \d/.test(String(err?.message)) && err?.message !== 'offline') {
-          aiOffline = true
-        }
-        console.warn('AI batch translate fallback to Google GTX:', err)
-        usedGoogleFallback = true
-        if (!aiOffline) {
-          const fb = await translateGoogleGtxMobile(nativeHttp, batch, null, eff, sourceLanguage, tgt).catch(() => ({}))
-          Object.assign(translatedMap, fb)
+        items = extractJsonArray(raw)
+      } catch {
+        // cả câu trả lời hỏng: để translateOneBatch hỏi lại
+      }
+      const got = {}
+      for (const it of items) {
+        const seg = segments[Number(it?.id)]
+        if (seg && batchIdSet.has(seg.id) && !isBadTranslation(it.vi_text, seg.source_text, tgt)) {
+          got[seg.id] = String(it.vi_text).trim()
         }
       }
+      return got
+    }
+
+    const translateOneBatch = async (batch) => {
+      let missing = batch
+      try {
+        // Câu thiếu hoặc hỏng thì hỏi lại chính AI theo nhóm nhỏ dần, rồi mới tới máy dịch thường. Một câu nhạy cảm bị chặn
+        // làm hỏng cả nhóm, kể cả khi chỉ nằm trong ngữ cảnh, nên lúc đó hỏi không kèm câu xung quanh.
+        let stuck = false
+        const sizes = [batch.length, 15, ...[4, 1].filter((n) => n < batch.length)]
+        for (const [turn, size] of sizes.entries()) {
+          if (aiOffline || !missing.length || (size === 1 && missing.length > 16)) break
+          const before = missing.length
+          const groups = []
+          for (let i = 0; i < missing.length; i += size) groups.push(missing.slice(i, i + size))
+          const answers = await Promise.allSettled(groups.map((g) => askBatch(g, stuck || turn >= 2)))
+          for (const a of answers) Object.assign(translatedMap, a.value) // một nhóm lỗi mạng không được làm mất các nhóm đã xong
+          const failed = answers.find((a) => a.reason)
+          if (failed) throw failed.reason
+          missing = missing.filter((s) => !translatedMap[s.id])
+          stuck = missing.length === before
+          if (turn >= 2 && stuck) break
+        }
+      } catch (err) {
+        if (!anyAiSucceeded && !/HTTP \d/.test(String(err?.message))) aiOffline = true
+        console.warn('AI batch translate fallback to Google GTX:', err)
+        missing = missing.filter((s) => !translatedMap[s.id])
+      }
+      if (missing.length && !aiOffline) await useGoogle(missing)
+    }
+
+    // Câu dài hơn khung thì giọng lồng phải đọc nhanh: nhờ AI viết gọn lại mà giữ đủ ý (như _condense_overbudget_llm ở backend)
+    condense = async (over) => {
+      if (!anyAiSucceeded) return {}
+      const groups = []
+      for (let i = 0; i < over.length; i += 30) groups.push(over.slice(i, i + 30))
+      const answers = await Promise.all(
+        groups.map((group) =>
+          askProviders(
+            `You are a film dubbing timing editor. Each "text" (${tgt.toUpperCase()}) is too long to be spoken in its time slot: it has "now" ${
+              tgt === 'ja' || tgt === 'zh' ? 'characters' : 'syllable-words'
+            }, the limit is "max".\nRewrite it within "max", keeping the full meaning of "source", the same forms of address and a natural spoken tone. Do not just cut words off the end.\nReturn ONLY a JSON array: [{"id":0,"vi_text":"..."}]\nItems:\n${JSON.stringify(group)}`
+          )
+            .then(extractJsonArray)
+            .catch(() => [])
+        )
+      )
+      return Object.fromEntries(answers.flat().map((it) => [Number(it?.id), String(it?.vi_text || '').trim()]))
     }
 
     const trWorker = async (wIdx) => {
@@ -1651,8 +2096,7 @@ export async function translateSegmentsMobile({
     let gDone = 0
     const gWorker = async (wIdx) => {
       for (let cIdx = wIdx; cIdx < gChunks.length; cIdx += gConcurrency) {
-        const fb = await translateGoogleGtxMobile(nativeHttp, gChunks[cIdx], null, eff, sourceLanguage, tgt).catch(() => ({}))
-        Object.assign(translatedMap, fb)
+        await useGoogle(gChunks[cIdx])
         gDone++
         onProgress?.(
           Math.round(25 + (gDone / gChunks.length) * 62),
@@ -1667,43 +2111,53 @@ export async function translateSegmentsMobile({
   const stillUntranslated = targets.filter((s) => !String(translatedMap[s.id] || '').trim())
   if (stillUntranslated.length > 0) {
     onProgress?.(90, `Đang dịch bù ${stillUntranslated.length} câu còn sót để đủ 100% video...`)
-    usedGoogleFallback = true
-    const rescue = await translateGoogleGtxMobile(
-      nativeHttp,
-      stillUntranslated,
-      null,
-      eff,
-      sourceLanguage,
-      tgt
-    ).catch(() => ({}))
-    Object.assign(translatedMap, rescue)
+    await useGoogle(stillUntranslated)
   }
   // Nguồn cuối như bản máy tính, không cần khóa
   const afterGoogle = targets.filter((s) => !String(translatedMap[s.id] || '').trim())
   if (afterGoogle.length > 0) {
-    usedGoogleFallback = true
-    Object.assign(translatedMap, await translateMyMemoryMobile(nativeHttp, afterGoogle, sourceLanguage, tgt))
+    const got = await translateMyMemoryMobile(nativeHttp, afterGoogle, spoken, tgt)
+    Object.assign(translatedMap, got)
+    Object.keys(got).forEach((id) => viaGoogle.add(id))
   }
   failed.push(...targets.filter((s) => !String(translatedMap[s.id] || '').trim()).map((s) => s.id))
 
-  // Như bản máy tính: để "Tự động" thì tin cách xưng hô AI chọn theo ngữ cảnh, chỉ ép khi người dùng đã chọn kiểu
-  const cfg = translationConfig || {}
-  const forcePronouns = Boolean(
-    (cfg.style && cfg.style !== 'auto_smooth') || cfg.first_person || cfg.second_person || cfg.third_male || cfg.person_noun
-  )
   const mappedSegments = segments.map((seg, idx) => {
     const isTarget = !targetSet || targetSet.has(seg.id)
     if (!isTarget) return seg
     let vi = translatedMap[seg.id] || seg.vi_text || ''
     if (!vi) return seg
-    if (tgt === 'vi' && (usedGoogleFallback || forcePronouns)) {
-      vi = polishViLineMobile(vi, eff, usedGoogleFallback, seg.source_text)
+    if (tgt === 'vi' && (viaGoogle.has(seg.id) || forcePronouns)) {
+      vi = polishViLineMobile(vi, eff, viaGoogle.has(seg.id), seg.source_text)
     }
     const nxt = idx + 1 < segments.length ? segments[idx + 1] : null
     const bgt = computeSegmentBudget(seg, nxt, tgt)
     vi = tightenForBudgetMobile(vi, bgt.max, tgt)
     return { ...seg, vi_text: vi }
   })
+
+  for (let round = 0; round < 2 && condense; round++) {
+    const over = mappedSegments.flatMap((seg, idx) => {
+      if (!translatedMap[seg.id]) return []
+      const max = computeSegmentBudget(seg, segments[idx + 1] || null, tgt).max
+      const now = countTargetUnits(seg.vi_text, tgt)
+      return now > max ? [{ id: idx, max, now, source: seg.source_text, text: seg.vi_text }] : []
+    })
+    if (!over.length) break
+    onProgress?.(92, `Đang viết gọn ${over.length} câu cho khớp nhịp nói...`)
+    const shorter = await condense(over)
+    let changed = false
+    for (const { id, now } of over) {
+      const seg = mappedSegments[id]
+      const text = shorter[id]
+      const units = countTargetUnits(text, tgt)
+      // Ngắn hụt dưới nửa trần là cắt mất ý, giữ câu cũ
+      if (!text || units >= now || units < 0.5 * over.find((o) => o.id === id).max || isBadTranslation(text, seg.source_text, tgt)) continue
+      mappedSegments[id] = { ...seg, vi_text: tgt === 'vi' && forcePronouns ? polishViLineMobile(text, eff, false, seg.source_text) : text }
+      changed = true
+    }
+    if (!changed) break
+  }
 
   // Auto-split any long multi-clause translated paragraph into crisp 1-2 line screen-safe subtitle cards!
   if (!targetSet) {

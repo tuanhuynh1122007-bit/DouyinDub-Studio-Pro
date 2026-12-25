@@ -24,6 +24,7 @@ import java.nio.ShortBuffer;
 import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -850,6 +851,69 @@ public final class NativeAudioAnalyzer {
                 prevFloor = sn[1] + 0.02;
             }
         }
+        return result;
+    }
+
+    private static final double MAX_FAINT_SEC = 480.0; // trần cho video dài, khoảng 4 lô gửi Gemini
+
+    /**
+     * Tiếng nói nhỏ dưới nhạc nền mà detectVocalIslandsNative bỏ qua: cùng cách dò nhưng ngưỡng thấp hơn,
+     * chỉ lấy phần nằm ngoài `islands`. Lẫn nhiều nhạc nên nơi gọi phải để AI nghe xem có lời hay không.
+     */
+    public static List<double[]> detectFaintIslands(short[] pcm, List<double[]> islands) {
+        List<double[]> result = new ArrayList<>();
+        final int hop = 160;
+        int nFrames = (pcm.length - 320) / hop + 1;
+        if (pcm.length <= 320) return result;
+        float[] rms = vocalRmsFrames(pcm, nFrames);
+        float base = Math.max(0.0024f, Math.max(
+                percentile(rms, 0, nFrames, 0.18) * 1.3f, percentile(rms, 0, nFrames, 0.96) * 0.05f));
+
+        float[] level = new float[nFrames]; // lớn hơn 1 là có tiếng
+        for (int b = 0; b < nFrames; b += 600) {
+            int end = Math.min(nFrames, b + 600);
+            float thr = Math.max(base, Math.max(
+                    percentile(rms, b, end, 0.20) * 1.4f, percentile(rms, b, end, 0.94) * 0.09f));
+            for (int f = b; f < end; f++) level[f] = rms[f] / thr;
+        }
+        for (double[] isl : islands) {
+            int from = Math.max(0, (int) Math.floor((isl[0] - 0.05) * SR / hop));
+            int to = Math.min(nFrames, (int) Math.ceil((isl[1] + 0.05) * SR / hop));
+            for (int f = from; f < to; f++) level[f] = -1f; // đã có người nghe đoạn này
+        }
+
+        List<double[]> found = new ArrayList<>(); // {bắt đầu, kết thúc, độ rõ}
+        int start = -1;
+        int last = -1;
+        double sum = 0;
+        for (int f = 0; f <= nFrames; f++) {
+            boolean on = f < nFrames && level[f] >= 1f;
+            if (on) {
+                if (start < 0) {
+                    start = f;
+                    sum = 0;
+                }
+                last = f;
+                sum += level[f];
+            }
+            if (start < 0) continue;
+            boolean wall = f == nFrames || level[f] < 0f;
+            if (wall || f - last >= 22 || f - start >= 440) {
+                double s = start * hop / (double) SR;
+                double e = (last * hop + 320) / (double) SR;
+                if (e - s >= 0.4) found.add(new double[]{round3(s), round3(e), sum / (last - start + 1)});
+                start = -1;
+            }
+        }
+
+        Collections.sort(found, (x, y) -> Double.compare(y[2], x[2]));
+        double total = 0;
+        for (double[] c : found) {
+            total += c[1] - c[0];
+            if (total > MAX_FAINT_SEC) break;
+            result.add(new double[]{c[0], c[1]});
+        }
+        Collections.sort(result, (x, y) -> Double.compare(x[0], y[0]));
         return result;
     }
 

@@ -24,10 +24,9 @@ import {
   uint8ToBase64,
 } from './audioDsp'
 import {
+  alignAudioWithOcrMobile,
   polishViLineMobile,
   bareText,
-  captionsFirst,
-  captionsMatchSpeech,
   resolveEffectivePronounsMobile,
   tightenForBudgetMobile,
   computeSegmentBudget,
@@ -772,83 +771,6 @@ function determineSubtitleCropNorm(project) {
   return { normX0: x0, normY0: y0, normX1: x1, normY1: y1 }
 }
 
-function alignAudioWithOcrMobile(audioSegs, ocrSegs) {
-  if (!ocrSegs || !ocrSegs.length) return audioSegs
-  if (!audioSegs || !audioSegs.length) return ocrSegs
-
-  const usedOcr = new Set()
-  const trusted = captionsMatchSpeech(audioSegs, ocrSegs)
-  const fused = trusted ? captionsFirst(audioSegs, ocrSegs) : []
-
-  for (const aSeg of trusted ? [] : audioSegs) {
-    const aDur = Math.max(0.18, aSeg.end - aSeg.start)
-    const strong = []
-    for (const oSeg of ocrSegs) {
-      if (usedOcr.has(oSeg.id)) continue
-      const ov = Math.min(aSeg.end + 0.12, oSeg.end) - Math.max(aSeg.start - 0.12, oSeg.start)
-      if (ov <= 0.14) continue
-      const oDur = Math.max(0.18, oSeg.end - oSeg.start)
-      if (ov / oDur >= 0.42 || ov / aDur >= 0.48) {
-        strong.push(oSeg)
-      }
-    }
-    strong.sort((x, y) => x.start - y.start)
-
-    if (strong.length === 1) {
-      const oSeg = strong[0]
-      const aNorm = bareText(aSeg.source_text)
-      const oNorm = bareText(oSeg.source_text)
-      const ratio = oNorm.length / Math.max(1, aNorm.length)
-      const copy = { ...aSeg }
-      if (oNorm && ratio >= 0.50 && ratio <= 1.85) {
-        copy.source_text = String(oSeg.source_text || '').trim()
-        usedOcr.add(oSeg.id)
-      }
-      fused.push(copy)
-    } else if (strong.length >= 2 && strong.length <= 4) {
-      let curS = aSeg.start
-      for (let i = 0; i < strong.length; i++) {
-        const oSeg = strong[i]
-        usedOcr.add(oSeg.id)
-        const isLast = i === strong.length - 1
-        let segE = aSeg.end
-        if (!isLast) {
-          const nxtO = strong[i + 1]
-          const rawB = 0.5 * (oSeg.end + nxtO.start)
-          const minB = curS + 0.20
-          const maxB = Math.max(minB, aSeg.end - 0.20 * (strong.length - 1 - i))
-          segE = Number(Math.max(minB, Math.min(maxB, rawB)).toFixed(3))
-        }
-        fused.push({
-          ...aSeg,
-          id: Math.random().toString(36).slice(2, 10),
-          start: Number(curS.toFixed(3)),
-          end: Number(Math.max(curS + 0.18, segE).toFixed(3)),
-          source_text: String(oSeg.source_text || aSeg.source_text || '').trim(),
-          vi_text: '',
-        })
-        curS = Number((segE + 0.02).toFixed(3))
-      }
-    } else {
-      fused.push({ ...aSeg })
-    }
-  }
-
-  fused.sort((a, b) => a.start - b.start || a.end - b.end)
-  const cleaned = []
-  for (const s of fused) {
-    if (!String(s.source_text || '').trim()) continue
-    const sc = { ...s }
-    if (cleaned.length > 0 && sc.start < cleaned[cleaned.length - 1].end + 0.015) {
-      sc.start = Number((cleaned[cleaned.length - 1].end + 0.02).toFixed(3))
-      sc.end = Number(Math.max(sc.start + 0.18, sc.end).toFixed(3))
-    }
-    sc.index = cleaned.length + 1
-    cleaned.push(sc)
-  }
-  return cleaned
-}
-
 export const standaloneApi = {
   async health() {
     const [settings] = await Promise.all([loadSettingsMobile(), ensureLocalMediaServer()])
@@ -1122,6 +1044,12 @@ export const standaloneApi = {
             }
           })
 
+        // Đoạn nhỏ dưới nhạc đi kèm nhãn `faint` để bước nghe xử lý riêng
+        const withFaint = (analysis) =>
+          [...(analysis?.islands || []), ...(analysis?.faintIslands || []).map((s) => ({ ...s, faint: true }))].sort(
+            (a, b) => a.start - b.start
+          )
+
         const runNativeOcr = async (speechIntervals = null, budgetMs = 0) => {
           const ocrRes = await NativeStudio.extractOcrSubtitlesNative({
             srcRelPath,
@@ -1132,7 +1060,12 @@ export const standaloneApi = {
               ? { speechIntervals: speechIntervals.map((c) => ({ start: c.start, end: c.end })) }
               : {}),
           })
-          return Array.isArray(ocrRes?.segments) ? ocrRes.segments : []
+          // Phụ đề Nhật hai dòng được ghép bằng dấu cách: bỏ đi để thành một câu liền
+          return (ocrRes?.segments || []).map((s) =>
+            /[\u3040-\u30ff]/.test(s.source_text)
+              ? { ...s, source_text: s.source_text.replace(/(?<=[\u3040-\u9fff、。！？])\s+(?=[\u3040-\u9fff「『])/g, '') }
+              : s
+          )
         }
 
         let finalAnalyzed = []
@@ -1140,7 +1073,7 @@ export const standaloneApi = {
         let missingSttCount = 0
 
         const transcribeAnalyzedIslands = async (audioAnalysis) => {
-          const nativeIslands = Array.isArray(audioAnalysis?.islands) ? audioAnalysis.islands : []
+          const nativeIslands = withFaint(audioAnalysis)
           if (nativeIslands.length === 0) return []
 
           const adtsRelPath = audioAnalysis?.adtsRelPath || pcmRelPath.replace(/\.pcm$/, '.aac')
@@ -1176,7 +1109,7 @@ export const standaloneApi = {
             onProgress: prog,
             onMissing: (n) => {
               missingSttCount = n
-              warning = `Còn ${n}/${nativeIslands.length} đoạn thoại chưa nghe được do Gemini lỗi hoặc hết lượt. Bấm Tách lời lại sau ít phút.`
+              warning = `Còn ${n}/${audioAnalysis.islands.length} đoạn thoại chưa nghe được do Gemini lỗi hoặc hết lượt. Bấm Tách lời lại sau ít phút.`
             },
           })
           return splitLongSourceSegmentsMobile(rawSegs)
@@ -1225,7 +1158,7 @@ export const standaloneApi = {
             pcmRelPath,
             pitchThresholdHz: threshold,
           })
-          const speechHints = Array.isArray(audioAnalysis?.islands) ? audioAnalysis.islands : []
+          const speechHints = withFaint(audioAnalysis)
           // Stage 2 (100% overlapped): Cloud ADTS HTTP/2 STT runs while Speech-Guided Hardware OCR jumps silent gaps!
           let sttError = null
           // Chữ phụ đề chỉ là phần phụ: quá giờ thì lấy phần đã quét, không bắt người dùng đợi

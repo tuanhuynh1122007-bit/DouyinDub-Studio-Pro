@@ -584,14 +584,19 @@ def _try_gemini_adts_batch_stt(
     prompt_hdr = (
         f"Transcribe EVERY numbered audio clip VERBATIM in its ORIGINAL spoken language ({lang_hint}).\n"
         "- Do NOT translate into another language. Do NOT invent or summarize words.\n"
+        "- Use the normal script of that language: Japanese in kanji + kana, Korean in Hangul. Never romaji, pinyin or another language.\n"
+        "- Write only the words heard INSIDE each clip, never words of the clip before or after it.\n"
+        '- Return one item for EVERY idx, also when "text" is "".\n'
+        "- Write swearing and intimate words exactly as spoken: never censor them, never use ***.\n"
         "- Keep short spoken interjections accurate (e.g. 啊, 嗯, 好的, 二哥, はい, yeah).\n"
         "- Clips are consecutive lines from the same video so keep proper nouns consistent.\n"
         '- If a clip contains ONLY background music/SFX/silence with NO human voice, set "text" to "".\n'
         'Return ONLY a valid JSON array: [{"idx": 0, "text": "..."}].'
     )
 
-    # Gom lô theo cả số cụm (<=56) và tổng thời lượng thoại (<=120s) cho tối đa 6 luồng HTTP/2
-    batch_size = max(10, min(56, -(-len(islands) // 4)))
+    # Gom lô theo cả số cụm và tổng thời lượng thoại (<=120s) cho tối đa 6 luồng HTTP/2. Lô càng dài Gemini càng dễ
+    # bỏ đoạn hoặc lệch số; chỉ video rất dài mới cần lô lớn để đỡ tốn lượt gọi
+    batch_size = max(10, min(56 if len(islands) >= 240 else 28, -(-len(islands) // 4)))
     max_batch_sec = 120.0
     batches: list[list[tuple[int, tuple[float, float]]]] = []
     cur_batch: list[tuple[int, tuple[float, float]]] = []
@@ -682,12 +687,8 @@ def _try_gemini_adts_batch_stt(
                 with cooldown_lock:
                     quota_since = None
                     model_cooldowns.pop(model_id, None)
-                cand_parts = (
-                    resp.json()
-                    .get("candidates", [{}])[0]
-                    .get("content", {})
-                    .get("parts", [])
-                )
+                cand = (resp.json().get("candidates") or [{}])[0]
+                cand_parts = (cand.get("content") or {}).get("parts", [])
                 raw_out = "".join(p.get("text", "") for p in cand_parts)
                 arr = _extract_json_list_fast(raw_out)
                 out: dict[int, str] = {}
@@ -724,24 +725,31 @@ def _try_gemini_adts_batch_stt(
 
     limits = httpx.Limits(max_connections=10, max_keepalive_connections=8)
     with httpx.Client(timeout=120.0, limits=limits) as client:
-        def _worker_batch(chunk: list[tuple[int, tuple[float, float]]]) -> None:
-            nonlocal done_batches, done_clips
+        halvings = 40
+
+        def _listen(chunk: list[tuple[int, tuple[float, float]]], first: bool = True) -> None:
+            """Một đoạn bị chặn (lời nhạy cảm) làm hỏng câu trả lời của cả lô: chia đôi dần tới khi chỉ còn đúng đoạn đó.
+            Đoạn không nghe được thì Whisper trên máy lo, bộ đó không kiểm duyệt."""
+            nonlocal halvings
             try:
                 res = _run_chunk(client, chunk)
                 with cooldown_lock:
                     transcribed_map.update(res)
             except Exception as err:
                 msg = str(err)
-                is_quota_or_auth = ("429" in msg) or any(f"HTTP {c}" in msg for c in (400, 401, 403))
-                if len(chunk) > 6 and not is_quota_or_auth:
-                    mid = len(chunk) // 2
-                    for sub in (chunk[:mid], chunk[mid:]):
-                        try:
-                            res_sub = _run_chunk(client, sub)
-                            with cooldown_lock:
-                                transcribed_map.update(res_sub)
-                        except Exception:
-                            pass
+                if "429" in msg or any(f"HTTP {c}" in msg for c in (400, 401, 403)):
+                    return
+                halvings -= 1
+                if halvings < 0 or not (len(chunk) > 1 if isinstance(err, ValueError) else first and len(chunk) > 6):
+                    return
+                mid = len(chunk) // 2
+                _listen(chunk[:mid], False)
+                _listen(chunk[mid:], False)
+
+        def _worker_batch(chunk: list[tuple[int, tuple[float, float]]]) -> None:
+            nonlocal done_batches, done_clips
+            try:
+                _listen(chunk)
             finally:
                 with cooldown_lock:
                     done_batches += 1
@@ -1238,7 +1246,8 @@ def transcribe_video(
 
 
 _CLAUSE_TOKEN_RE = re.compile(r"[^。！？；，、.!?;:—–]+[。！？；，、.!?;:—–\"”’')]*")
-_CJK_BREAK_WORDS = ("但是", "不过", "因为", "所以", "如果", "虽然", "而且", "然后", "可是", "竟然", "却", "から", "けど", "しかし", "そして")
+_CJK_BREAK_WORDS = ("但是", "不过", "因为", "所以", "如果", "虽然", "而且", "然后", "可是", "竟然", "却")
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
 _LATIN_BREAK_WORDS = {
     "and", "but", "so", "because", "when", "while", "if", "that", "which", "before", "after",
     "nhưng", "mà", "vì", "nên", "rồi", "khi", "nếu", "để", "thì", "và", "còn", "hoặc",
@@ -1246,6 +1255,25 @@ _LATIN_BREAK_WORDS = {
 
 
 _VI_COMPOUND_PREFIX = {"vậy", "thế", "nhưng", "cho", "bởi", "mặc", "dù", "ngay", "chẳng"}
+
+
+def ja_breaks(text: str) -> list[tuple[int, int]]:
+    """Những chỗ cắt được mà không đứt giữa từ tiếng Nhật: sau dấu câu (0), sau đuôi vế câu (1), sau trợ từ (2),
+    luôn với điều kiện chữ kế tiếp là kanji hoặc katakana. Trả về [(vị trí, hạng)]. Giống jaBreaks ở bản điện thoại."""
+    out: list[tuple[int, int]] = []
+    for i in range(1, len(text)):
+        if re.match(r"[。！？!?、，,…」』）]", text[i]):
+            continue
+        before = text[:i]
+        if re.search(r"[。！？!?、，,…]$", before):
+            out.append((i, 0))
+        elif not re.match(r"[\u4e00-\u9fff\u30a1-\u30fa]", text[i]):
+            continue
+        elif re.search(r"(?:けど|けれど|から|ので|のに|たら|なら|れば|って|し|て|が|ね|よ)$", before):
+            out.append((i, 1))
+        elif re.search(r"[はをにでともへや]$", before):
+            out.append((i, 2))
+    return out
 
 
 def _split_run_on_clause_py(text: str, target_u: int, hard_max_u: int, is_cjk: bool) -> list[str]:
@@ -1257,6 +1285,15 @@ def _split_run_on_clause_py(text: str, target_u: int, hard_max_u: int, is_cjk: b
         u_len = len(re.sub(r"[\W_]+", "", clean))
         if u_len <= grace_max or len(clean) <= grace_max:
             return [clean]
+        if _KANA_RE.search(clean):
+            half = len(clean) / 2
+            spots = [b for b in ja_breaks(clean) if 0.25 * len(clean) <= b[0] <= 0.75 * len(clean)]
+            if not spots:
+                return [clean]  # thà dài một chút còn hơn đứt giữa từ
+            cut = min(spots, key=lambda b: abs(b[0] - half) + 2 * b[1])[0]
+            return _split_run_on_clause_py(clean[:cut], target_u, hard_max_u, True) + _split_run_on_clause_py(
+                clean[cut:], target_u, hard_max_u, True
+            )
         mid = min(target_u, (len(clean) + 1) // 2)
         lo = max(4, int(len(clean) * 0.34))
         hi = min(len(clean) - 4, int(len(clean) * 0.68))
@@ -1347,8 +1384,10 @@ def split_long_source_segments(
         src = (seg.source_text or "").strip()
         dur = max(0.20, seg.end - seg.start)
         is_cjk = bool(_CJK_CHAR_RE.search(src))
-        target_u = 13 if is_cjk else 10
-        hard_max_u = 19 if is_cjk else 14
+        # Cùng một ý, tiếng Nhật cần gấp rưỡi số chữ của tiếng Trung
+        is_ja = bool(_KANA_RE.search(src))
+        target_u = 22 if is_ja else 13 if is_cjk else 10
+        hard_max_u = 34 if is_ja else 19 if is_cjk else 14
         max_parts = max(1, int((dur + 0.02) // 0.55))
         if not src or max_parts <= 1:
             out.append(seg.model_copy())
@@ -1435,6 +1474,12 @@ def _bare(text: str) -> str:
 
 def _shared_chars(a: str, b: str) -> int:
     return sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
+
+
+def _same_words(ocr: list[Segment], heard: Segment) -> bool:
+    """Chữ trên hình có thể là tiêu đề, logo hoặc phụ đề tiếng khác: chỉ thay lời nghe được khi hai bên giống nhau."""
+    shown, said = "".join(_bare(o.source_text) for o in ocr), _bare(heard.source_text)
+    return _shared_chars(shown, said) >= 0.5 * min(len(shown), len(said))
 
 
 def _captions_match_speech(audio_segs: list[Segment], ocr_segs: list[Segment]) -> bool:
@@ -1556,14 +1601,14 @@ def align_audio_with_ocr_segments(
             ratio = len(o_norm) / max(1, len(a_norm))
 
             chosen_copy = a_seg.model_copy()
-            if not other_audio_sharing and o_norm and 0.50 <= ratio <= 1.85:
+            if not other_audio_sharing and o_norm and 0.50 <= ratio <= 1.85 and _same_words([o_seg], a_seg):
                 # Giữ 100% timestamp giọng nói chuẩn của Whisper, nâng cấp mặt chữ chuẩn từ OCR
                 chosen_copy.source_text = o_seg.source_text.strip()
                 used_ocr_ids.add(o_seg.id)
                 ocr_matched_count += 1
             fused.append(chosen_copy)
 
-        elif 2 <= len(strong_ocr) <= 4:
+        elif 2 <= len(strong_ocr) <= 4 and _same_words(strong_ocr, a_seg):
             # 1 hơi nói liên tục của diễn viên được biên tập viên tách làm 2-4 thẻ chữ ngắn trên hình:
             # giữ đúng điểm mở miệng a_seg.start & điểm dứt lời a_seg.end, tìm điểm lặng hơi giữa câu để chia khớp thẻ chữ!
             cur_s = a_seg.start

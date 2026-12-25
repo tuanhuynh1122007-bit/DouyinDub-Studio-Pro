@@ -514,7 +514,7 @@ test('translateSegmentsMobile cross-falls back from Gemini to custom OpenAI-comp
       return {
         status: 200,
         text: JSON.stringify({
-          choices: [{ message: { content: '[{"id":"s1","vi_text":"Chúng ta đi thôi"}]' } }],
+          choices: [{ message: { content: '[{"id":0,"vi_text":"Chúng ta đi thôi"}]' } }],
         }),
       }
     },
@@ -559,7 +559,7 @@ test('translateSegmentsMobile moves to Gemini when the OpenAI router answers wit
     settings: { translation_provider: 'openai', openai_api_key: 'o', gemini_api_key: 'g', openai_base_url: 'https://r.example/v1' },
     nativeHttp: async ({ url }) =>
       url.includes('generativelanguage')
-        ? { status: 200, text: JSON.stringify({ candidates: [{ content: { parts: [{ text: '[{"id":"s1","vi_text":"Chúng ta đi thôi"}]' }] } }] }) }
+        ? { status: 200, text: JSON.stringify({ candidates: [{ content: { parts: [{ text: '[{"id":0,"vi_text":"Chúng ta đi thôi"}]' }] } }] }) }
         : { status: 500, text: '{"error":"x"}' },
     failed: [],
   })
@@ -880,9 +880,242 @@ test('phone trusts the AI pronouns in automatic mode and enforces a chosen style
       settings: { gemini_api_key: 'k' },
       nativeHttp: async () => ({
         status: 200,
-        text: JSON.stringify({ candidates: [{ content: { parts: [{ text: '[{"id":"a","vi_text":"Anh có khỏe không, bạn tôi?"}]' }] } }] }),
+        text: JSON.stringify({ candidates: [{ content: { parts: [{ text: '[{"id":0,"vi_text":"Anh có khỏe không, bạn tôi?"}]' }] } }] }),
       }),
     })
   assert.equal((await run({}))[0].vi_text, 'Anh có khỏe không, bạn tôi?')
   assert.equal((await run({ style: 'xuanhuan' }))[0].vi_text, 'Anh có khỏe không, ngươi ta?')
+})
+
+// ---------------------------------------------------------------------------
+// Tiếng Nhật
+// ---------------------------------------------------------------------------
+const geminiReply = (rows) => ({
+  status: 200,
+  text: JSON.stringify({ candidates: [{ content: { parts: [{ text: typeof rows === 'string' ? rows : JSON.stringify(rows) }] } }] }),
+})
+
+test('phone never cuts a Japanese line in the middle of a word', async () => {
+  const { splitLongSourceSegmentsMobile, splitOversizedTranslatedSegmentsMobile, joinBrokenJapaneseMobile } = await import(
+    '../src/mobile/mobileTranslator.js'
+  )
+  const cut = (source_text) =>
+    splitLongSourceSegmentsMobile([{ id: 'a', start: 0, end: 6, source_text }]).map((s) => s.source_text)
+  assert.deepEqual(cut('もしかしてあの人が持って行ったんじゃないかと思うんだけど'), ['もしかしてあの人が持って行ったんじゃないかと思うんだけど'])
+  assert.deepEqual(cut('昨日の夜からずっと雨が降っていたから今日の試合はたぶん中止になると思うんだけどどうかな'), [
+    '昨日の夜からずっと雨が降っていたから',
+    '今日の試合はたぶん中止になると思うんだけどどうかな',
+  ])
+  const cards = splitOversizedTranslatedSegmentsMobile(
+    [{ id: 'a', start: 0, end: 6, source_text: '我以为你昨天已经把那件事告诉他了', vi_text: '昨日もうあの話を彼に伝えてくれたものだとばかり思っていたのに' }],
+    'ja'
+  ).map((s) => s.vi_text)
+  assert.equal(cards.join(''), '昨日もうあの話を彼に伝えてくれたものだとばかり思っていたのに')
+  assert.ok(cards.slice(0, -1).every((c) => /[ぁ-んァ-ン]$/.test(c)))
+
+  const joined = joinBrokenJapaneseMobile([
+    { start: 0, end: 1.2, source_text: '私はそれを' },
+    { start: 1.4, end: 2.4, source_text: '見ていません。' },
+    { start: 2.6, end: 3.4, source_text: '本当です。' },
+    { start: 9, end: 10, source_text: '我知道了' },
+    { start: 10.01, end: 11, source_text: '走吧' },
+  ])
+  assert.deepEqual(joined.map((s) => s.source_text), ['私はそれを見ていません。', '本当です。', '我知道了', '走吧'])
+  assert.equal(joined[0].end, 2.4)
+})
+
+test('everyday words do not turn a video into a costume drama', async () => {
+  const { resolveEffectivePronounsMobile } = await import('../src/mobile/mobileTranslator.js')
+  const first = (...lines) => resolveEffectivePronounsMobile({}, '', lines.map((source_text) => ({ source_text }))).first_person
+  assert.equal(first('今日の天気はいいね', '世界で一番好き', '神社に行こう', 'この技術はすごい'), 'tôi')
+  assert.equal(first('今天天气不错', '我知道没办法', '他姓王', '修一下手机'), 'tôi')
+  assert.equal(first('本座今日便要渡劫', '师尊，弟子愿往'), 'ta')
+})
+
+test('phone listens again to clips the AI left empty, and filters made-up words under music', async () => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js?again=1')
+  // Câu ở giây 10 bị nhạc cắt làm ba mảnh: nghe riêng chỉ ra mảnh đầu, nghe cả cụm mới đủ
+  const whole = 'おかしいな、さっきまでここにあったのに'
+  const said = { 0: '昨日は眠れなかった', 3: '本当に大丈夫なの', 6: '早く帰ろうよ', 10: 'おかしい', 20: '小さい声で話してる', 23: 'ご視聴ください', 26: 'ご視聴ください', 29: 'ご視聴ください', 32: '早く帰ろうよ', 35: 'please subscribe to this channel' }
+  const asked = []
+  const segs = await transcribeIslandsMobile({
+    islands: [
+      ...[0, 3, 6].map((start) => ({ start, end: start + 1.5 })),
+      { start: 10, end: 10.4 },
+      { start: 10.5, end: 12, faint: true },
+      { start: 12.1, end: 12.4 },
+      { start: 15, end: 17 },
+      ...[20, 23, 26, 29, 35].map((start) => ({ start, end: start + 1.5, faint: true })),
+    ],
+    settings: { gemini_api_key: 'k' },
+    nativeGeminiAudioBatch: async ({ slices, promptText }) => {
+      const strict = /mostly background music/.test(promptText)
+      asked.push(`${slices.map((s) => s.start)}${strict ? ' nhỏ' : ''}`)
+      const first = asked.length <= 2
+      return geminiReply(
+        slices.flatMap((s, idx) => (first && s.start === 3 ? [] : [{ idx, text: s.end - s.start > 2.3 ? whole : said[s.start] || '' }]))
+      )
+    },
+  })
+  assert.deepEqual(asked, ['0,3,6,10,12.1,15', '10.5,20,23,26,29,35 nhỏ', '3,10,15'])
+  assert.deepEqual(segs.map((s) => s.source_text), ['昨日は眠れなかった', '本当に大丈夫なの', '早く帰ろうよ', whole, '小さい声で話してる'])
+  assert.deepEqual([segs[3].start, segs[3].end], [10, 12.4])
+  assert.ok(segs.every((s) => s.faint === undefined))
+})
+
+test('phone keeps the heard words when the text on screen says something else', async () => {
+  const { alignAudioWithOcrMobile } = await import('../src/mobile/mobileTranslator.js')
+  const heard = [
+    { id: 'a', start: 0, end: 2, source_text: '傘を見ませんでしたか' },
+    { id: 'b', start: 3, end: 6, source_text: '田中さんはもう帰りましたよ' },
+    { id: 'c', start: 7, end: 9, source_text: '明日また来ます' },
+  ]
+  const shown = [
+    { id: 'o1', start: 0, end: 2, source_text: '新発売中キャンペーン' },
+    { id: 'o2', start: 3, end: 4.5, source_text: '你有没有看到' },
+    { id: 'o3', start: 4.5, end: 6, source_text: '那把红色的伞' },
+    { id: 'o4', start: 7, end: 9, source_text: '明日、また来ます！' },
+  ]
+  assert.deepEqual(alignAudioWithOcrMobile(heard, shown).map((s) => s.source_text), [
+    '傘を見ませんでしたか', '田中さんはもう帰りましたよ', '明日、また来ます！',
+  ])
+})
+
+test('phone translation asks the AI again for missing or half-translated lines before using Google', async () => {
+  const { translateSegmentsMobile } = await import('../src/mobile/mobileTranslator.js?retry=1')
+  const prompts = []
+  const out = await translateSegmentsMobile({
+    segments: [
+      { id: 'x1', start: 0, end: 3, source_text: '田中さんはもう帰りました' },
+      { id: 'x2', start: 3.2, end: 6, source_text: '本当に見てないんだ' },
+      { id: 'x3', start: 6.2, end: 9, source_text: '大丈夫' },
+    ],
+    settings: { gemini_api_key: 'k' },
+    nativeHttp: async ({ url, bodyBase64, body }) => {
+      assert.ok(url.includes('generativelanguage'), 'không được gọi máy dịch thường')
+      prompts.push(JSON.parse(body ?? Buffer.from(bodyBase64, 'base64').toString('utf8')).contents[0].parts[0].text)
+      return prompts.length === 1
+        ? geminiReply('[{"id":0,"vi_text":"Tanaka về rồi."},{"id":1,"vi_text":"Tớ 本当 không thấy"},{"id":2,"vi_te')
+        : geminiReply([{ id: 1, vi_text: 'Tớ thật sự không thấy.' }, { id: 2, vi_text: 'Không sao.' }, { id: 0, vi_text: 'sai câu' }])
+    },
+  })
+  assert.equal(prompts.length, 2)
+  assert.match(prompts[0], /source is Japanese/)
+  assert.match(prompts[0], /romaji/)
+  assert.deepEqual(out.map((s) => s.vi_text), ['Tanaka về rồi.', 'Tớ thật sự không thấy.', 'Không sao.'])
+})
+
+test('phone shortens only the lines that are too long to be spoken in time', async () => {
+  const { translateSegmentsMobile, computeSegmentBudget, countTargetUnits } = await import('../src/mobile/mobileTranslator.js?condense=1')
+  const segments = [
+    { id: 'a', start: 0, end: 1.2, source_text: '早く逃げろ' },
+    { id: 'b', start: 1.3, end: 4, source_text: 'もう間に合わないよ' },
+  ]
+  let sent = ''
+  const out = await translateSegmentsMobile({
+    segments,
+    settings: { gemini_api_key: 'k' },
+    nativeHttp: async ({ bodyBase64, body }) => {
+      const prompt = JSON.parse(body ?? Buffer.from(bodyBase64, 'base64').toString('utf8')).contents[0].parts[0].text
+      if (!/timing editor/.test(prompt)) {
+        return geminiReply([{ id: 0, vi_text: 'Mọi người hãy mau chóng chạy trốn khỏi nơi này đi' }, { id: 1, vi_text: 'Không kịp nữa đâu.' }])
+      }
+      sent = prompt
+      return geminiReply([{ id: 0, vi_text: 'Mau chạy đi!' }])
+    },
+  })
+  assert.ok(!sent.includes('間に合わない'))
+  assert.deepEqual(out.map((s) => s.vi_text), ['Mau chạy đi!', 'Không kịp nữa đâu.'])
+  assert.ok(countTargetUnits(out[0].vi_text, 'vi') <= computeSegmentBudget(segments[0], segments[1], 'vi').max)
+})
+
+test('Google is told the real source language, not the one left in the project', async () => {
+  const { translateSegmentsMobile } = await import('../src/mobile/mobileTranslator.js?sl=1')
+  const urls = []
+  await translateSegmentsMobile({
+    segments: [{ id: 'a', start: 0, end: 3, source_text: '大丈夫' }, { id: 'b', start: 3, end: 6, source_text: 'もう帰りましょう' }],
+    sourceLanguage: 'zh',
+    nativeHttp: async ({ url }) => {
+      urls.push(url)
+      throw new Error('HTTP 400')
+    },
+    failed: [],
+  }).catch(() => {})
+  const google = urls.filter((u) => u.includes('translate.googleapis'))
+  assert.ok(google.length && google.every((u) => u.includes('sl=ja')), google[0])
+})
+
+test('Japanese line budget follows the measured voice speed', async () => {
+  const { computeSegmentBudget } = await import('../src/mobile/mobileTranslator.js')
+  const b = computeSegmentBudget({ start: 0, end: 3 }, { start: 3, end: 4 }, 'ja')
+  assert.deepEqual([b.ideal, b.max], [17, 20])
+})
+
+// ---------------------------------------------------------------------------
+// Lời nhạy cảm bị Gemini chặn
+// ---------------------------------------------------------------------------
+const geminiBlocked = { status: 200, text: JSON.stringify({ promptFeedback: { blockReason: 'PROHIBITED_CONTENT' } }) }
+
+test('one blocked line does not spoil the translation of the others', async () => {
+  const { translateSegmentsMobile } = await import('../src/mobile/mobileTranslator.js?blocked=1')
+  const segments = Array.from({ length: 30 }, (_, i) => ({ id: `s${i}`, start: i * 3, end: i * 3 + 2.8, source_text: i === 12 ? '禁句' : `第${i}句话` }))
+  const toGoogle = []
+  let calls = 0
+  const out = await translateSegmentsMobile({
+    segments,
+    sourceLanguage: 'zh',
+    settings: { gemini_api_key: 'k' },
+    nativeHttp: async ({ url, body, bodyBase64 }) => {
+      const text = body ?? Buffer.from(bodyBase64, 'base64').toString('utf8')
+      if (url.includes('translate.googleapis')) {
+        const q = decodeURIComponent(text.slice(2))
+        toGoogle.push(q)
+        return { status: 200, text: JSON.stringify([[[q.replace('禁句', 'câu nóng')]]]) }
+      }
+      calls++
+      const prompt = JSON.parse(text).contents[0].parts[0].text
+      assert.match(prompt, /never censor/)
+      if (prompt.includes('禁句')) return geminiBlocked
+      return geminiReply([...prompt.matchAll(/"t":"第(\d+)句话","translate":true/g)].map((m) => ({ id: Number(m[1]), vi_text: m[1] === '3' && calls < 4 ? 'Đồ ***' : `Câu số ${m[1]}` })))
+    },
+  })
+  assert.ok(out.every((s, i) => (i === 12 ? /câu nóng/i.test(s.vi_text) : s.vi_text === `Câu số ${i}`)), JSON.stringify(out.map((s) => s.vi_text)))
+  assert.equal(toGoogle.length, 1)
+  assert.ok(calls <= 20, `${calls} lượt gọi`)
+})
+
+test('a blocked clip goes to the on-device listener, the clips around it keep their words', async () => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js?blockedclip=1')
+  const RealWorker = globalThis.Worker
+  const heardOffline = []
+  globalThis.Worker = class {
+    postMessage({ opts }) {
+      heardOffline.push(opts.language)
+      queueMicrotask(() => this.onmessage({ data: { text: '聞こえた言葉' } }))
+    }
+    terminate() {}
+  }
+  let calls = 0
+  let missing = 0
+  try {
+    const segs = await transcribeIslandsMobile({
+      islands: Array.from({ length: 20 }, (_, i) => ({ start: i * 3, end: i * 3 + 1.5 })),
+      settings: { gemini_api_key: 'k' },
+      loadFallbackPcm: async () => new Float32Array(60 * 16000),
+      nativeGeminiAudioBatch: async ({ slices }) => {
+        calls++
+        return slices.some((s) => s.start === 21)
+          ? geminiBlocked
+          : geminiReply(slices.map((s, idx) => ({ idx, text: `これは${s.start}番目です。` })))
+      },
+      onMissing: (n) => (missing = n),
+    })
+    assert.equal(segs.length, 20)
+    assert.equal(segs[7].source_text, '聞こえた言葉')
+    assert.deepEqual(heardOffline, ['japanese'])
+    assert.equal(missing, 0)
+    assert.ok(calls <= 10, `${calls} lượt gọi`)
+  } finally {
+    globalThis.Worker = RealWorker
+  }
 })

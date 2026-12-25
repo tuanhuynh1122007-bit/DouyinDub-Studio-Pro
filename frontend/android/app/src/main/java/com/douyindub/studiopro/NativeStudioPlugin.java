@@ -278,6 +278,8 @@ public class NativeStudioPlugin extends Plugin {
 
                 emitTranscribeProgress(18, "Đang đo tần số F0 Nam/Nữ (" + islands.size() + " cụm)...");
                 JSArray analyzed = NativeAudioAnalyzer.computeGenderBatchParallel(pcmShorts, islands, thresholdHz);
+                JSArray faint = NativeAudioAnalyzer.computeGenderBatchParallel(
+                        pcmShorts, NativeAudioAnalyzer.detectFaintIslands(pcmShorts, islands), thresholdHz);
                 // Free ~115MB PCM heap immediately
                 pcmShorts = null;
 
@@ -287,6 +289,7 @@ public class NativeStudioPlugin extends Plugin {
                 ret.put("pcmPath", pcmFile.getAbsolutePath());
                 ret.put("adtsRelPath", adtsRelPath);
                 ret.put("islands", analyzed);
+                ret.put("faintIslands", faint);
                 ret.put("totalSamples", totalSamples);
                 call.resolve(ret);
             } catch (Exception e) {
