@@ -6,6 +6,7 @@ import {
   adjustClockSkewFromServerDate,
   buildEdgeTtsRequest,
   getPresetById,
+  restoreChosenViVoice,
   VOICE_PRESETS_LIST,
 } from './edgeTtsProtocol'
 import {
@@ -15,6 +16,7 @@ import {
   estimateSegmentPitchAndGender,
   mixFinalAudioTrack,
   readMonoWav16FromUrl,
+  readWav16SamplesFromUrl,
   timeStretchWsola,
   shortenInnerPauses,
   trimOuterSilencePcm,
@@ -536,7 +538,7 @@ async function synthesizeTrimmedPcmMobile({ text, voiceName, pitchHz, ratePct, t
   throw lastErr || new Error('Không thể tạo giọng đọc Edge-TTS.')
 }
 
-async function extractProjectAudioPcm(projectId, targetSr = 16000) {
+async function extractProjectAudioPcm(projectId, targetSr = 16000, read = readMonoWav16FromUrl) {
   const srcRel = `projects/${projectId}/source.mp4`
   const dstRel = `projects/${projectId}/audio_${targetSr}.wav`
   try {
@@ -545,7 +547,7 @@ async function extractProjectAudioPcm(projectId, targetSr = 16000) {
       dstRelPath: dstRel,
       targetSampleRate: targetSr,
     })
-    return await readMonoWav16FromUrl(toWebViewUrl(res.path, Date.now()))
+    return await read(toWebViewUrl(res.path, Date.now()))
   } catch (err) {
     console.warn('Native MediaCodec audio extract fallback to WebAudio:', err)
     const srcUrl = standaloneMediaUrls.sourceVideo(projectId, Date.now())
@@ -1054,6 +1056,10 @@ export const standaloneApi = {
           return Array.isArray(ocrRes?.segments) ? ocrRes.segments : []
         }
 
+        let finalAnalyzed = []
+        let warning = ''
+        let missingSttCount = 0
+
         const transcribeAnalyzedIslands = async (audioAnalysis) => {
           const nativeIslands = Array.isArray(audioAnalysis?.islands) ? audioAnalysis.islands : []
           if (nativeIslands.length === 0) return []
@@ -1068,6 +1074,7 @@ export const standaloneApi = {
 
           const rawSegs = await transcribeIslandsMobile({
             pcm16k: fallbackPcm,
+            loadFallbackPcm: () => extractProjectAudioPcm(id, 16000),
             nativeGeminiAudioBatch: hasGeminiKey
               ? ({ modelId, promptText, slices }) =>
                   NativeStudio.transcribeGeminiBatchNative({
@@ -1091,6 +1098,10 @@ export const standaloneApi = {
             settings,
             nativeHttp: (opts) => NativeStudio.httpRequest(opts),
             onProgress: prog,
+            onMissing: (n) => {
+              missingSttCount = n
+              warning = `Còn ${n}/${nativeIslands.length} đoạn thoại chưa nghe được do Gemini lỗi hoặc hết lượt. Bấm Tách lời lại sau ít phút.`
+            },
           })
           return splitLongSourceSegmentsMobile(rawSegs)
         }
@@ -1103,9 +1114,6 @@ export const standaloneApi = {
           })
           return transcribeAnalyzedIslands(audioAnalysis)
         }
-
-        let finalAnalyzed = []
-        let warning = ''
 
         if (effMode === 'ocr_only' || effMode === 'auto_ocr') {
           prog(8, 'Đang quét phụ đề trên khung hình bằng phần cứng (ML Kit Offline)...')
@@ -1139,8 +1147,8 @@ export const standaloneApi = {
           const speechHints = Array.isArray(audioAnalysis?.islands) ? audioAnalysis.islands : []
           // Stage 2 (100% overlapped): Cloud ADTS HTTP/2 STT runs while Speech-Guided Hardware OCR jumps silent gaps!
           let sttError = null
-          // Chữ phụ đề chỉ là phần phụ: quá giờ thì lấy phần đã quét, không bắt người dùng đợi
-          const ocrBudgetMs = Math.round(Math.min(90, Math.max(30, (proj.duration || 60) * 0.4))) * 1000
+          // Giới hạn OCR tỉ lệ theo độ dài video (45s..240s) để video 15-60 phút không bị cắt cụt nửa sau
+          const ocrBudgetMs = Math.round(Math.min(240, Math.max(45, (proj.duration || 60) * 0.4))) * 1000
           const ocrStarted = Date.now()
           muteNative = true
           let [audioSegs, ocrSegsRaw] = await Promise.all([
@@ -1155,17 +1163,20 @@ export const standaloneApi = {
               }),
             speechHints.length > 0 ? runNativeOcr(speechHints, ocrBudgetMs).catch(() => []) : Promise.resolve([]),
           ])
-          // Nghe không ra gì thì tự quét chữ cả video, khỏi phải đổi chế độ bằng tay
-          if (!audioSegs.length && (!ocrSegsRaw.length || Date.now() - ocrStarted >= ocrBudgetMs)) {
+          const ocrHitCap = Date.now() - ocrStarted >= ocrBudgetMs - 1000
+          // Nghe không ra gì hoặc còn thiếu đoạn ở video dài mà OCR bị chạm trần -> quét lại phụ đề cả video
+          if ((!audioSegs.length && (!ocrSegsRaw.length || ocrHitCap)) || (missingSttCount > 0 && ocrHitCap)) {
             sttDone = false // chỉ còn quét chữ: hiện tiến trình thật
-            prog(80, 'Không nghe được lời -> tự quét phụ đề trên cả video...')
-            ocrSegsRaw = await runNativeOcr().catch(() => [])
+            prog(80, 'Đang quét bù phụ đề cho toàn bộ video...')
+            ocrSegsRaw = await runNativeOcr().catch(() => ocrSegsRaw)
           }
           // Ném lỗi ở đây để không ghi đè lời thoại cũ bằng danh sách rỗng
           if (!audioSegs.length && !ocrSegsRaw.length) {
             throw sttError || new Error('Không tìm thấy lời thoại hay phụ đề trong video này.')
           }
-          if (sttError) warning = `Chỉ lấy được chữ phụ đề. ${sttError.message}`
+          if (sttError) {
+            warning = warning ? `${warning} · Chỉ lấy được chữ phụ đề. ${sttError.message}` : `Chỉ lấy được chữ phụ đề. ${sttError.message}`
+          }
           const ocrSegs = splitLongSourceSegmentsMobile(ocrSegsRaw)
           const fused = splitLongSourceSegmentsMobile(alignAudioWithOcrMobile(audioSegs, ocrSegs))
           finalAnalyzed = attachPresetsAndGender(fused)
@@ -1309,15 +1320,24 @@ export const standaloneApi = {
       'vi-VN': 'Xin chào! Đây là giọng lồng tiếng chạy trực tiếp trên ứng dụng Android của bạn.',
     }
     const sampleText = (text || '').trim() || samples[localePrefix] || samples['vi-VN']
+    const cacheKey = `${voiceName}|${pitchHz}|${ratePct}|${sampleText}`
+    if (!standaloneApi._previewCache) standaloneApi._previewCache = new Map()
+    const cachedUrl = standaloneApi._previewCache.get(cacheKey)
+    if (cachedUrl) return cachedUrl
+
+    let h = 0
+    for (let i = 0; i < cacheKey.length; i++) h = ((h << 5) - h + cacheKey.charCodeAt(i)) | 0
     const pcm = await synthesizeTrimmedPcmMobile({
       text: sampleText,
       voiceName,
       pitchHz,
       ratePct,
-      tempKey: `preview_${Date.now()}`,
+      tempKey: `preview_${(h >>> 0).toString(36)}`,
     })
     const wav = encodeWav16BitMono(pcm, 24000)
-    return URL.createObjectURL(new Blob([wav], { type: 'audio/wav' }))
+    const blobUrl = URL.createObjectURL(new Blob([wav], { type: 'audio/wav' }))
+    standaloneApi._previewCache.set(cacheKey, blobUrl)
+    return blobUrl
   },
 
   async generateAllTts(id) {
@@ -1325,7 +1345,9 @@ export const standaloneApi = {
     const job = createMobileJob('tts', id, 'Đang chuẩn bị tạo giọng lồng tiếng...')
     runMobileJob(job, async (prog) => {
       const fresh = await standaloneApi.getProject(id)
-      let ordered = [...(fresh.segments || [])].sort((a, b) => a.start - b.start)
+      let ordered = [...(fresh.segments || [])]
+        .sort((a, b) => a.start - b.start)
+        .map((s) => restoreChosenViVoice(s, fresh.audio_mix))
 
       if (fresh.audio_mix?.dub_mode === 'single') {
         const p = getPresetById(
@@ -1430,24 +1452,83 @@ export const standaloneApi = {
       const srcUrl = standaloneMediaUrls.sourceVideo(id, Date.now())
       const sr = 24000
 
-      prog(5, 'Đang tách & trộn âm thanh gốc + lồng tiếng Auto-Ducking...')
-      const origPcm = await extractProjectAudioPcm(id, sr).catch(() => new Float32Array(0))
-      const dubSegsPcm = []
-      for (const seg of fresh.segments || []) {
-        const segAbs = fresh._native_paths?.segs?.[seg.id]
-        if (seg.tts_file && segAbs) {
-          const p = await readMonoWav16FromUrl(toWebViewUrl(segAbs, Date.now())).catch(() => null)
-          if (p?.length) dubSegsPcm.push({ start: seg.start, pcm: p })
+      prog(5, 'Đang tách & trộn âm thanh gốc + lồng tiếng Auto-Ducking (streaming RAM thấp)...')
+      let mixedAudioPcm = null
+      let mixedAudioStream = null
+      const origWavRel = `projects/${id}/audio_${sr}.wav`
+      const mixedWavRel = `projects/${id}/mixed_${sr}.wav`
+      const placements = (fresh.segments || [])
+        .map((seg) => ({
+          path: fresh._native_paths?.segs?.[seg.id] || '',
+          start: Number(seg.start) || 0,
+        }))
+        .filter((p) => p.path)
+
+      if (typeof NativeStudio.mixFinalAudioWavNative === 'function' && typeof NativeStudio.readAudioWavChunkBase64 === 'function') {
+        try {
+          await NativeStudio.extractAudioToWav16BitMono({
+            srcRelPath: `projects/${id}/source.mp4`,
+            dstRelPath: origWavRel,
+            targetSampleRate: sr,
+          }).catch(() => null)
+          const mixRes = await NativeStudio.mixFinalAudioWavNative({
+            origRelPath: origWavRel,
+            dstRelPath: mixedWavRel,
+            totalDurationSec: fresh.duration || 10,
+            sampleRate: sr,
+            originalVolume: Number(fresh.audio_mix?.original_volume ?? 0.22),
+            dubVolume: Number(fresh.audio_mix?.dub_volume ?? 1.05),
+            autoDucking: fresh.audio_mix?.auto_ducking !== false,
+            duckingLevel: Number(fresh.audio_mix?.ducking_level ?? 0.25),
+            placements,
+          })
+          const decodePcm16Chunk = (b64) => {
+            if (!b64) return new Float32Array(0)
+            const bin = atob(b64)
+            const n = Math.floor(bin.length / 2)
+            const f32 = new Float32Array(n)
+            for (let i = 0; i < n; i++) {
+              let v = bin.charCodeAt(i * 2) | (bin.charCodeAt(i * 2 + 1) << 8)
+              if (v >= 0x8000) v -= 0x10000
+              f32[i] = v / 32768.0
+            }
+            return f32
+          }
+          mixedAudioStream = {
+            totalSamples: Number(mixRes?.totalSamples || Math.ceil((fresh.duration || 10) * sr)),
+            readChunk: async (sampleOffset, sampleCount) => {
+              const r = await NativeStudio.readAudioWavChunkBase64({
+                relPath: mixedWavRel,
+                sampleOffset,
+                sampleCount,
+              })
+              return decodePcm16Chunk(r?.base64 || '')
+            },
+            readAll: () => readMonoWav16FromUrl(toWebViewUrl(mixRes.path, Date.now())),
+          }
+        } catch (mixErr) {
+          console.warn('Native streaming mix fallback to JS:', mixErr)
         }
       }
 
-      const mixedAudioPcm = mixFinalAudioTrack({
-        originalPcm: origPcm,
-        dubSegmentsPcm: dubSegsPcm,
-        totalDurationSec: fresh.duration || 10,
-        sr,
-        audioMix: fresh.audio_mix,
-      })
+      if (!mixedAudioStream) {
+        const origPcm = await extractProjectAudioPcm(id, sr, readWav16SamplesFromUrl).catch(() => new Float32Array(0))
+        const dubSegsPcm = []
+        for (const seg of fresh.segments || []) {
+          const segAbs = fresh._native_paths?.segs?.[seg.id]
+          if (seg.tts_file && segAbs) {
+            const p = await readWav16SamplesFromUrl(toWebViewUrl(segAbs, Date.now())).catch(() => null)
+            if (p?.length) dubSegsPcm.push({ start: seg.start, pcm: p })
+          }
+        }
+        mixedAudioPcm = mixFinalAudioTrack({
+          originalPcm: origPcm,
+          dubSegmentsPcm: dubSegsPcm,
+          totalDurationSec: fresh.duration || 10,
+          sr,
+          audioMix: fresh.audio_mix,
+        })
+      }
 
       const relOutStream = `projects/${id}/output.mp4`
       let streamedAbsPath = ''
@@ -1455,6 +1536,7 @@ export const standaloneApi = {
         videoSrcUrl: srcUrl,
         project: fresh,
         mixedAudioPcm,
+        mixedAudioStream,
         audioSampleRate: sr,
         onProgress: prog,
         streamWriter: async ({ data, position, truncate }) => {

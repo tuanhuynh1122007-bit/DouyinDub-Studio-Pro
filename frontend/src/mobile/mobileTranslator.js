@@ -362,6 +362,7 @@ async function executeGeminiWithChain(preferredModel, sendForModel, onStatus = n
       } catch (netErr) {
         lastErr = netErr
         if (Date.now() > deadline) throw lastErr
+        onStatus?.('Chưa kết nối được Gemini, đang thử lại (kiểm tra mạng)...')
         const netDelay = Math.round(1500 * Math.pow(1.7, attempt) + Math.random() * 500)
         await new Promise((r) => setTimeout(r, Math.min(18000, netDelay)))
         continue
@@ -774,6 +775,7 @@ function describeSttError(err) {
 
 export async function transcribeIslandsMobile({
   pcm16k = null,
+  loadFallbackPcm = null,
   readWavBatch = null,
   nativeGeminiAudioBatch = null,
   islands,
@@ -781,6 +783,7 @@ export async function transcribeIslandsMobile({
   settings = {},
   nativeHttp,
   onProgress,
+  onMissing = null,
 }) {
   const sr = 16000
   const geminiKey = (settings.gemini_api_key || '').trim()
@@ -894,13 +897,18 @@ export async function transcribeIslandsMobile({
     const unrecoveredIslands = []
     let completedBatches = 0
     const concurrency = Math.min(4, batches.length)
+    let anySucceeded = false
+    let offline = false // cả lượt thử đầu không tới được Gemini: chạy tiếp các lô còn lại chỉ tốn hàng chục phút
 
     const runBatchIsolated = async (chunkIslands) => {
       try {
-        return await transcribeChunkGroup(chunkIslands)
+        const res = await transcribeChunkGroup(chunkIslands)
+        anySucceeded = true
+        return res
       } catch (err) {
         sttError = err
-        if (chunkIslands.length > 4 && !isFatal(err)) {
+        if (!anySucceeded && !/HTTP \d/.test(String(err?.message))) offline = true
+        if (chunkIslands.length > 4 && !isFatal(err) && !offline) {
           const mid = Math.ceil(chunkIslands.length / 2)
           const res = []
           try {
@@ -923,7 +931,7 @@ export async function transcribeIslandsMobile({
 
     const sttWorker = async (workerIdx) => {
       for (let bIdx = workerIdx; bIdx < batches.length; bIdx += concurrency) {
-        if (sttError && isFatal(sttError)) unrecoveredIslands.push(...batches[bIdx])
+        if (offline || (sttError && isFatal(sttError))) unrecoveredIslands.push(...batches[bIdx])
         else batchResults[bIdx] = await runBatchIsolated(batches[bIdx])
         completedBatches++
         const doneClips = Math.min(validIslands.length, completedBatches * batchSize)
@@ -940,7 +948,7 @@ export async function transcribeIslandsMobile({
     // Recovery pass: NEVER drop the second half of a long video on temporary RPM limits!
     let stillMissing = unrecoveredIslands
     // Chưa lô nào thành công thì dịch vụ đang hỏng hẳn, không nghe bù nữa
-    for (let pass = 1; pass <= 2 && stillMissing.length > 0 && geminiSegments.length > 0; pass++) {
+    for (let pass = 1; pass <= 2 && stillMissing.length > 0 && geminiSegments.length > 0 && !isFatal(sttError); pass++) {
       onProgress?.(
         78 + pass * 3,
         `Đang nghe bù ${stillMissing.length} cụm thoại còn sót để đủ 100% video (lượt ${pass})...`
@@ -959,48 +967,67 @@ export async function transcribeIslandsMobile({
       stillMissing = nextMissing
     }
     failedIslands = stillMissing
-
     // If Gemini succeeded on >= 92% of clips, don't force a 75MB WASM download for a few pure-noise clips
     if (geminiSegments.length > 0 && failedIslands.length <= Math.max(2, Math.floor(validIslands.length * 0.08))) {
       failedIslands = []
     }
   }
 
-  // Tier 2 (Zero-Key Free or Fallback for remaining failed clips): On-Device Quantized Whisper ONNX
+  // Tier 2 (Zero-Key Free or Lazy Fallback for remaining failed clips on 15m+ videos): On-Device Whisper ONNX
   const fallbackSegments = []
-  if (failedIslands.length > 0 && pcm16k && pcm16k.length > 0) {
-    onProgress?.(24, 'Đang chạy bộ nghe giọng Whisper trực tiếp trên thiết bị...')
-    const asr = await getOnDeviceWhisperPipeline((msg) => onProgress?.(26, msg))
-    const langMap = { zh: 'chinese', ja: 'japanese', en: 'english', ko: 'korean' }
-    const whisperLang = langMap[language] || undefined
-
-    for (let i = 0; i < failedIslands.length; i++) {
-      const isl = failedIslands[i]
-      onProgress?.(
-        Math.round(30 + ((i + 1) / Math.max(1, failedIslands.length)) * 48),
-        `Đang nghe Offline câu ${i + 1}/${failedIslands.length}...`
-      )
-      const i0 = Math.max(0, Math.floor(isl.start * sr))
-      const i1 = Math.min(pcm16k.length, Math.ceil(isl.end * sr))
-      const slice = pcm16k.slice(i0, i1)
-      if (slice.length < sr * 0.16) continue
-
-      const out = await asr(slice, {
-        ...(whisperLang ? { language: whisperLang } : {}),
-        task: 'transcribe',
-      })
-      const txt = String(out?.text || '').trim()
-      if (!txt || /(字幕|谢谢观看|ご視聴ありがとう|thanks for watching)/i.test(txt)) continue
-      fallbackSegments.push({
-        ...isl,
-        id: Math.random().toString(36).slice(2, 10),
-        index: 0,
-        start: isl.start,
-        end: isl.end,
-        source_text: txt,
-        vi_text: '',
-      })
+  let activePcm16k = pcm16k
+  if (failedIslands.length > 0 && (!activePcm16k || activePcm16k.length === 0) && typeof loadFallbackPcm === 'function') {
+    try {
+      onProgress?.(82, `Đang nạp âm thanh cục bộ để Whisper nghe bù ${failedIslands.length} đoạn còn sót...`)
+      activePcm16k = await loadFallbackPcm()
+    } catch (loadErr) {
+      console.warn('Could not load fallback PCM for Whisper:', loadErr)
     }
+  }
+
+  let unrecoveredAfterWhisper = failedIslands.length
+  if (failedIslands.length > 0 && activePcm16k && activePcm16k.length > 0) {
+    try {
+      onProgress?.(failedIslands.length < islands.length ? 84 : 24, 'Đang chạy bộ nghe giọng Whisper trực tiếp trên thiết bị...')
+      const asr = await getOnDeviceWhisperPipeline((msg) => onProgress?.(failedIslands.length < islands.length ? 85 : 26, msg))
+      const langMap = { zh: 'chinese', ja: 'japanese', en: 'english', ko: 'korean' }
+      const whisperLang = langMap[language] || undefined
+
+      unrecoveredAfterWhisper = 0
+      for (let i = 0; i < failedIslands.length; i++) {
+        const isl = failedIslands[i]
+        onProgress?.(
+          Math.round(30 + ((i + 1) / Math.max(1, failedIslands.length)) * 48),
+          `Đang nghe Offline câu ${i + 1}/${failedIslands.length}...`
+        )
+        const i0 = Math.max(0, Math.floor(isl.start * sr))
+        const i1 = Math.min(activePcm16k.length, Math.ceil(isl.end * sr))
+        const slice = activePcm16k.slice(i0, i1)
+        if (slice.length < sr * 0.16) continue
+
+        const out = await asr(slice, {
+          ...(whisperLang ? { language: whisperLang } : {}),
+          task: 'transcribe',
+        })
+        const txt = String(out?.text || '').trim()
+        if (!txt || /(字幕|谢谢观看|ご視聴ありがとう|thanks for watching)/i.test(txt)) continue
+        fallbackSegments.push({
+          ...isl,
+          id: Math.random().toString(36).slice(2, 10),
+          index: 0,
+          start: isl.start,
+          end: isl.end,
+          source_text: txt,
+          vi_text: '',
+        })
+      }
+    } catch (whisperErr) {
+      console.warn('Whisper fallback failed:', whisperErr)
+      if (!geminiSegments.length) throw whisperErr
+    }
+  }
+  if (unrecoveredAfterWhisper > 0 && geminiSegments.length > 0) {
+    onMissing?.(unrecoveredAfterWhisper)
   }
 
   const all = [...geminiSegments, ...fallbackSegments]
@@ -1199,6 +1226,36 @@ export async function translateSegmentsMobile({
 
     let doneBatches = 0
     const concurrency = Math.min(4, batches.length)
+    let anyAiSucceeded = false
+    let aiOffline = false
+    const openaiBase = (settings.openai_base_url || 'https://api.openai.com/v1').replace(/\/+$/, '')
+    const canCrossFallbackOpenAi = Boolean(openaiKey && !/^https?:\/\/api\.openai\.com(\/|$)/i.test(openaiBase))
+    const callOpenAiPrompt = async (promptText) => {
+      const r = await nativeHttp({
+        url: `${openaiBase}/chat/completions`,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${openaiKey}`,
+        },
+        body: JSON.stringify({
+          model: settings.openai_model || 'gpt-4o-mini',
+          temperature: 0.3,
+          messages: [{ role: 'user', content: promptText }],
+        }),
+      })
+      const j = JSON.parse(r.text || '{}')
+      return j?.choices?.[0]?.message?.content || ''
+    }
+    const callGeminiPrompt = (promptText) =>
+      callGeminiHttp(
+        nativeHttp,
+        geminiKey,
+        settings.gemini_model || 'gemini-3.5-flash-lite',
+        [{ role: 'user', parts: [{ text: promptText }] }],
+        null,
+        { temperature: 0.25, responseMimeType: 'application/json' }
+      )
 
     const translateOneBatch = async (batch) => {
       const batchIdSet = new Set(batch.map((s) => s.id))
@@ -1240,34 +1297,30 @@ export async function translateSegmentsMobile({
         `Items:\n${JSON.stringify(payload)}`
 
       try {
+        if (aiOffline) throw new Error('offline')
         let rawText = ''
         if (useProvider === 'gemini') {
-          rawText = await callGeminiHttp(
-            nativeHttp,
-            geminiKey,
-            settings.gemini_model || 'gemini-3.5-flash-lite',
-            [{ role: 'user', parts: [{ text: prompt }] }],
-            null,
-            { temperature: 0.25, responseMimeType: 'application/json' }
-          )
+          try {
+            rawText = await callGeminiPrompt(prompt)
+          } catch (gemErr) {
+            if (canCrossFallbackOpenAi) {
+              rawText = await callOpenAiPrompt(prompt)
+            } else {
+              throw gemErr
+            }
+          }
         } else {
-          const base = (settings.openai_base_url || 'https://api.openai.com/v1').replace(/\/+$/, '')
-          const r = await nativeHttp({
-            url: `${base}/chat/completions`,
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${openaiKey}`,
-            },
-            body: JSON.stringify({
-              model: settings.openai_model || 'gpt-4o-mini',
-              temperature: 0.3,
-              messages: [{ role: 'user', content: prompt }],
-            }),
-          })
-          const j = JSON.parse(r.text || '{}')
-          rawText = j?.choices?.[0]?.message?.content || ''
+          try {
+            rawText = await callOpenAiPrompt(prompt)
+          } catch (oaErr) {
+            if (geminiKey) {
+              rawText = await callGeminiPrompt(prompt)
+            } else {
+              throw oaErr
+            }
+          }
         }
+        anyAiSucceeded = true
         const arr = extractJsonArray(rawText)
         const batchOut = {}
         for (const it of arr) {
@@ -1282,10 +1335,15 @@ export async function translateSegmentsMobile({
           Object.assign(translatedMap, fb)
         }
       } catch (err) {
+        if (!anyAiSucceeded && !/HTTP \d/.test(String(err?.message)) && err?.message !== 'offline') {
+          aiOffline = true
+        }
         console.warn('AI batch translate fallback to Google GTX:', err)
         usedGoogleFallback = true
-        const fb = await translateGoogleGtxMobile(nativeHttp, batch, null, eff, sourceLanguage, tgt).catch(() => ({}))
-        Object.assign(translatedMap, fb)
+        if (!aiOffline) {
+          const fb = await translateGoogleGtxMobile(nativeHttp, batch, null, eff, sourceLanguage, tgt).catch(() => ({}))
+          Object.assign(translatedMap, fb)
+        }
       }
     }
 

@@ -385,7 +385,7 @@ export const VOICE_PRESETS_LIST = [
   { id: 'male_deep', label: 'Nam trầm uy lực', language: 'vi', gender: 'male', voice_name: 'vi-VN-NamMinhNeural', pitch_hz: -14, rate_pct: -5, description: 'Giọng nam trầm sâu cho nhân vật nam chính / hành động' },
   // ZH (4)
   { id: 'zh_female_natural', label: 'Nữ Trung tự nhiên (Xiaoxiao)', language: 'zh', gender: 'female', voice_name: 'zh-CN-XiaoxiaoNeural', pitch_hz: 0, rate_pct: 0, description: 'Giọng nữ phổ thông chuẩn xác, tự nhiên giàu cảm xúc' },
-  { id: 'zh_female_ lively', label: 'Nữ Trung trẻ trung (Xiaoyi)', language: 'zh', gender: 'female', voice_name: 'zh-CN-XiaoyiNeural', pitch_hz: 2, rate_pct: 6, description: 'Giọng nữ sáng, hoạt bát hợp phim ngắn & hoạt hình' },
+  { id: 'zh_female_lively', label: 'Nữ Trung trẻ trung (Xiaoyi)', language: 'zh', gender: 'female', voice_name: 'zh-CN-XiaoyiNeural', pitch_hz: 2, rate_pct: 6, description: 'Giọng nữ sáng, hoạt bát hợp phim ngắn & hoạt hình' },
   { id: 'zh_male_natural', label: 'Nam Trung tự nhiên (Yunxi)', language: 'zh', gender: 'male', voice_name: 'zh-CN-YunxiNeural', pitch_hz: 0, rate_pct: 0, description: 'Giọng nam phổ thông ấm áp, cực chuẩn thoại phim/Douyin' },
   { id: 'zh_male_deep', label: 'Nam Trung trầm hùng (Yunjian)', language: 'zh', gender: 'male', voice_name: 'zh-CN-YunjianNeural', pitch_hz: -6, rate_pct: -2, description: 'Giọng nam khí chất điện ảnh, tiên hiệp & hành động' },
   // JA (4)
@@ -398,7 +398,26 @@ export const VOICE_PRESETS_LIST = [
   { id: 'en_female_expressive', label: 'Nữ Anh năng động (Aria)', language: 'en', gender: 'female', voice_name: 'en-US-AriaNeural', pitch_hz: 3, rate_pct: 8, description: 'Giọng nữ sắc nét hợp review & kể chuyện kịch tính' },
   { id: 'en_male_natural', label: 'Nam Anh-Mỹ tự nhiên (Andrew)', language: 'en', gender: 'male', voice_name: 'en-US-AndrewNeural', pitch_hz: 0, rate_pct: 0, description: 'Giọng nam tiếng Anh ấm áp, chân thực như người thật' },
   { id: 'en_male_deep', label: 'Nam Anh trầm điện ảnh (Christopher)', language: 'en', gender: 'male', voice_name: 'en-US-ChristopherNeural', pitch_hz: -8, rate_pct: -3, description: 'Giọng nam trầm sâu cho trailer / phim hành động' },
-].map((p) => (p.id === 'zh_female_ lively' ? { ...p, id: 'zh_female_lively' } : p))
+]
+
+const LEGACY_BACKUP_VOICES = new Set([
+  'en-US-AvaMultilingualNeural',
+  'en-US-AndrewMultilingualNeural',
+])
+
+export function restoreChosenViVoice(seg, audioMix = {}) {
+  if (!seg || !LEGACY_BACKUP_VOICES.has(seg.voice_name)) return seg
+  const presetId =
+    seg.voice_preset ||
+    (seg.gender === 'male' ? audioMix.default_male_preset || 'male_natural' : audioMix.default_female_preset || 'female_natural')
+  const preset = getPresetById(presetId)
+  return {
+    ...seg,
+    voice_preset: preset.id,
+    voice_name: preset.voice_name,
+    _tts_sig: '',
+  }
+}
 
 export function getPresetById(id) {
   return VOICE_PRESETS_LIST.find((p) => p.id === id) || VOICE_PRESETS_LIST[0]

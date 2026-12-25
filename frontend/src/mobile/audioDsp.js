@@ -16,10 +16,18 @@ function getDecodeContext() {
 }
 
 export async function readMonoWav16FromUrl(wavUrl) {
+  const pcm = await readWav16SamplesFromUrl(wavUrl)
+  const out = new Float32Array(pcm.length)
+  for (let i = 0; i < pcm.length; i++) out[i] = pcm[i] / 32768.0
+  return out
+}
+
+// Giữ nguyên 16-bit (nhẹ bằng nửa Float32) cho bước xuất video dài
+export async function readWav16SamplesFromUrl(wavUrl) {
   const res = await fetch(wavUrl)
   if (!res.ok) throw new Error(`Không thể đọc file WAV âm thanh (${res.status})`)
   const ab = await res.arrayBuffer()
-  if (ab.byteLength <= 44) return new Float32Array(0)
+  if (ab.byteLength <= 44) return new Int16Array(0)
   // Find 'data' chunk offset safely (standard 44 bytes, or scan RIFF chunks if extra metadata exists)
   const dv = new DataView(ab)
   let dataOffset = 44
@@ -37,12 +45,8 @@ export async function readMonoWav16FromUrl(wavUrl) {
       pos += 8 + chunkLen + (chunkLen % 2)
     }
   }
-  const sampleCount = Math.floor(dataBytes / 2)
-  const out = new Float32Array(sampleCount)
-  for (let i = 0, bytePos = dataOffset; i < sampleCount; i++, bytePos += 2) {
-    out[i] = dv.getInt16(bytePos, true) / 32768.0
-  }
-  return out
+  // WAV là little-endian như mọi máy Android; khối data luôn bắt đầu ở byte chẵn
+  return new Int16Array(ab, dataOffset, Math.floor(dataBytes / 2))
 }
 
 export async function decodeMediaToMonoPcm(urlOrArrayBuffer, targetSr = 16000) {
@@ -574,17 +578,19 @@ export function mixFinalAudioTrack({
   audioMix = {},
 }) {
   const totalSamples = Math.max(1, Math.ceil(totalDurationSec * sr))
-  const dubTrack = new Float32Array(totalSamples)
-  const dubActiveMask = new Float32Array(totalSamples)
+  // Một mảng ra duy nhất (cộng giọng lồng vào trước, trộn tại chỗ) để video dài không làm WebView hết bộ nhớ
+  const out = new Float32Array(totalSamples)
+  const dubActiveMask = new Uint8Array(totalSamples)
 
   for (const item of dubSegmentsPcm) {
     const startIdx = Math.max(0, Math.round(item.start * sr))
     const pcm = item.pcm
     if (!pcm || !pcm.length) continue
     const endIdx = Math.min(totalSamples, startIdx + pcm.length)
+    const scale = pcm instanceof Int16Array ? 1 / 32768 : 1
     for (let i = startIdx; i < endIdx; i++) {
-      dubTrack[i] += pcm[i - startIdx]
-      dubActiveMask[i] = 1.0
+      out[i] += pcm[i - startIdx] * scale
+      dubActiveMask[i] = 1
     }
   }
 
@@ -594,7 +600,7 @@ export function mixFinalAudioTrack({
   const autoDuck = audioMix.auto_ducking !== false
   const duckLvl = Number(audioMix.ducking_level ?? 0.25)
 
-  const out = new Float32Array(totalSamples)
+  const origScale = originalPcm instanceof Int16Array ? 1 / 32768 : 1
   let env = 0
   const atk = 1 - Math.exp(-1 / Math.max(1, 0.025 * sr))
   const rel = 1 - Math.exp(-1 / Math.max(1, 0.140 * sr))
@@ -603,8 +609,8 @@ export function mixFinalAudioTrack({
     const target = dubActiveMask[i]
     env += (target - env) * (target > env ? atk : rel)
     const duckFactor = autoDuck ? 1 - env * (1 - duckLvl) : 1.0
-    const origSample = originalPcm && i < originalPcm.length ? originalPcm[i] * origVol * duckFactor : 0
-    const mixed = origSample + dubTrack[i] * dubVol
+    const origSample = originalPcm && i < originalPcm.length ? originalPcm[i] * origScale * origVol * duckFactor : 0
+    const mixed = origSample + out[i] * dubVol
     // Soft limiter at 0.95
     out[i] = Math.max(-0.96, Math.min(0.96, mixed))
   }

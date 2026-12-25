@@ -108,49 +108,60 @@ export default function SettingsModal({ open, onClose, onSaved }) {
             </div>
           )}
 
-          {/* Cookies Douyin */}
-          <section className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="font-bold text-slate-100">Cookies Douyin (cookies.txt)</h3>
-                <p className="text-[11px] text-slate-400">
-                  Khuyên dùng để tải mọi link Douyin không logo ổn định, tránh bị chặn anti-bot.
-                </p>
+          {/* Cookies Douyin (PC only) */}
+          {!api.isStandalone && (
+            <section className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="font-bold text-slate-100">Cookies Douyin (cookies.txt)</h3>
+                  <p className="text-[11px] text-slate-400">
+                    Khuyên dùng để tải mọi link Douyin không logo ổn định, tránh bị chặn anti-bot.
+                  </p>
+                </div>
+                {form.cookies_present && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-400">
+                    <CheckCircle2 className="h-3.5 w-3.5" /> Đã nạp ({form.cookies_size} B)
+                  </span>
+                )}
               </div>
-              {form.cookies_present && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-400">
-                  <CheckCircle2 className="h-3.5 w-3.5" /> Đã nạp ({form.cookies_size} B)
-                </span>
-              )}
-            </div>
-            <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 font-semibold text-slate-200 hover:bg-slate-700">
-              <Upload className="h-3.5 w-3.5 text-indigo-400" />
-              <span>Chọn file cookies.txt từ máy</span>
-              <input type="file" accept=".txt" onChange={handleCookieUpload} className="hidden" />
-            </label>
-            {cookieMsg && <div className="text-[11px] text-emerald-400">{cookieMsg}</div>}
-          </section>
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 font-semibold text-slate-200 hover:bg-slate-700">
+                <Upload className="h-3.5 w-3.5 text-indigo-400" />
+                <span>Chọn file cookies.txt từ máy</span>
+                <input type="file" accept=".txt" onChange={handleCookieUpload} className="hidden" />
+              </label>
+              {cookieMsg && <div className="text-[11px] text-emerald-400">{cookieMsg}</div>}
+            </section>
+          )}
 
-          {/* Whisper */}
-          <section className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-2.5">
-            <h3 className="font-bold text-slate-100">Nhận diện giọng nói (Faster-Whisper)</h3>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-slate-400">Mô hình Whisper</label>
-                <select
-                  value={form.whisper_model}
-                  onChange={(e) => setForm({ ...form, whisper_model: e.target.value })}
-                  className="h-9 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-slate-100"
-                >
-                  <option value="tiny">tiny (Rất nhanh)</option>
-                  <option value="base">base (Nhanh)</option>
-                  <option value="small">small (Cân bằng - Khuyên dùng)</option>
-                  <option value="medium">medium (Chính xác cao)</option>
-                  <option value="large-v3-turbo">large-v3-turbo (Tốt nhất)</option>
-                </select>
+          {/* Whisper (PC only — Android uses Gemini Audio + ML Kit OCR + Whisper Offline fallback) */}
+          {!api.isStandalone ? (
+            <section className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-2.5">
+              <h3 className="font-bold text-slate-100">Nhận diện giọng nói (Faster-Whisper)</h3>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-slate-400">Mô hình Whisper</label>
+                  <select
+                    value={form.whisper_model}
+                    onChange={(e) => setForm({ ...form, whisper_model: e.target.value })}
+                    className="h-9 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-slate-100"
+                  >
+                    <option value="tiny">tiny (Rất nhanh)</option>
+                    <option value="base">base (Nhanh)</option>
+                    <option value="small">small (Cân bằng - Khuyên dùng)</option>
+                    <option value="medium">medium (Chính xác cao)</option>
+                    <option value="large-v3-turbo">large-v3-turbo (Tốt nhất)</option>
+                  </select>
+                </div>
               </div>
-            </div>
-          </section>
+            </section>
+          ) : (
+            <section className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-1">
+              <h3 className="font-bold text-slate-100">Tải Douyin & Nhận diện giọng trên Android</h3>
+              <p className="text-[11px] leading-relaxed text-slate-400">
+                Bản APK tự bóc tách video không logo mà không cần file cookies.txt. Khi tách lời, app kết hợp quét phụ đề ML Kit Offline, nghe AI Gemini và tự dự phòng Whisper cục bộ nếu có câu bị sót.
+              </p>
+            </section>
+          )}
 
           {/* Dịch thuật AI */}
           <section className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-3">

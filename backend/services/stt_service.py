@@ -103,9 +103,18 @@ def _load_pcm16_mono_float(wav_path: Path) -> tuple[int, np.ndarray]:
     return sr, audio
 
 
-def _fft_size(n: int) -> int:
-    """Độ dài chẵn lũy thừa 2: FFT trên độ dài có thừa số nguyên tố lớn chậm gấp nhiều lần."""
-    return 1 << max(0, n - 1).bit_length()
+def _band_filter(audio: np.ndarray, sr: int, gain_of, n_fft: int = 1 << 20) -> np.ndarray:
+    """Lọc dải tần theo từng khối ~1 phút. FFT cả video một lượt tốn hơn 2 GB RAM và vài phút với video dài."""
+    margin = sr  # chồng 1 giây mỗi đầu để mép khối không bị vọng
+    step = n_fft - 2 * margin
+    gain = gain_of(np.fft.rfftfreq(n_fft, 1.0 / sr))
+    out = np.empty(len(audio), dtype=np.float32)
+    for p in range(0, len(audio), step):
+        lo = max(0, p - margin)
+        piece = audio[lo : p + step + margin]
+        n = min(step, len(audio) - p)
+        out[p : p + n] = np.fft.irfft(np.fft.rfft(piece, n_fft) * gain, n=n_fft)[p - lo : p - lo + n]
+    return out
 
 
 def _build_vocal_signals(audio: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray]:
@@ -116,19 +125,18 @@ def _build_vocal_signals(audio: np.ndarray, sr: int) -> tuple[np.ndarray, np.nda
         empty = np.zeros(0, dtype=np.float32)
         return empty, empty
 
-    n_fft = _fft_size(len(audio))
-    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
-    mask = np.zeros_like(freqs, dtype=np.float32)
-    in_band = (freqs >= 180.0) & (freqs <= 3800.0)
-    mask[in_band] = 1.0
-    # Smooth cosine roll-off (120-180Hz & 3800-4400Hz) to eliminate Gibbs time-domain ringing
-    low_taper = (freqs >= 120.0) & (freqs < 180.0)
-    high_taper = (freqs > 3800.0) & (freqs <= 4400.0)
-    mask[low_taper] = 0.5 * (1.0 - np.cos(np.pi * (freqs[low_taper] - 120.0) / 60.0))
-    mask[high_taper] = 0.5 * (1.0 + np.cos(np.pi * (freqs[high_taper] - 3800.0) / 600.0))
+    def _vocal_mask(freqs: np.ndarray) -> np.ndarray:
+        mask = np.zeros_like(freqs, dtype=np.float32)
+        in_band = (freqs >= 180.0) & (freqs <= 3800.0)
+        mask[in_band] = 1.0
+        # Smooth cosine roll-off (120-180Hz & 3800-4400Hz) to eliminate Gibbs time-domain ringing
+        low_taper = (freqs >= 120.0) & (freqs < 180.0)
+        high_taper = (freqs > 3800.0) & (freqs <= 4400.0)
+        mask[low_taper] = 0.5 * (1.0 - np.cos(np.pi * (freqs[low_taper] - 120.0) / 60.0))
+        mask[high_taper] = 0.5 * (1.0 + np.cos(np.pi * (freqs[high_taper] - 3800.0) / 600.0))
+        return mask
 
-    spec = np.fft.rfft(audio, n_fft)
-    vocal_clean = np.fft.irfft(spec * mask, n=n_fft)[: len(audio)].astype(np.float32)
+    vocal_clean = _band_filter(audio, sr, _vocal_mask)
 
     vocal_boosted = vocal_clean.copy()
     global_rms = float(np.sqrt(np.mean(vocal_clean ** 2)) + 1e-8)
@@ -242,12 +250,7 @@ def _detect_speech_islands(
         merged.append((cur_s, ce))
 
     # Loại bỏ các tiếng trống/nổ ngắn (< 0.32s) không có năng lượng formant giọng người (320Hz-2600Hz)
-    n_fft = _fft_size(len(audio))
-    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
-    formant_sig = np.fft.irfft(
-        np.fft.rfft(audio, n_fft) * ((freqs >= 320.0) & (freqs <= 2600.0)),
-        n=n_fft,
-    )[: len(audio)].astype(np.float32)
+    formant_sig = _band_filter(audio, sr, lambda f: (f >= 320.0) & (f <= 2600.0))
 
     filtered_merged: list[tuple[float, float]] = []
     for cs, ce in merged:

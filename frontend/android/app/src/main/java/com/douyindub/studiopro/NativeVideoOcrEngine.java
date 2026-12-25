@@ -243,6 +243,7 @@ public final class NativeVideoOcrEngine {
                     boolean[] activeContour = null;
                     boolean hasActiveCandidate = false;
                     boolean[] prevEmptyContour = null;
+                    int heldSameCount = 0;
 
                     long lastOutputAt = System.nanoTime();
                     while (!outputDone) {
@@ -361,9 +362,13 @@ public final class NativeVideoOcrEngine {
                                             activeChroma = null;
                                             activeContour = null;
                                             prevEmptyContour = null;
+                                            heldSameCount = 0;
                                             cleared = true;
                                         } else if (hasActiveCandidate && activeGray != null && activeChroma != null && activeContour != null
+                                                && heldSameCount < 7
                                                 && isSameSubtitlePatchColorAware(activeGray, activeChroma, activeContour, pa.gray, pa.chroma, pa.contour)) {
+                                            // Periodically re-read held frames (every 8th) to catch typewriter/progressive subtitles
+                                            heldSameCount++;
                                             isSameAsActive = true;
                                         } else if (!hasActiveCandidate && prevEmptyContour != null
                                                 && contourDiffRatio(pa.contour, prevEmptyContour) < 0.015) {
@@ -380,6 +385,7 @@ public final class NativeVideoOcrEngine {
                                             activeContour = pa.contour;
                                             hasActiveCandidate = true;
                                             prevEmptyContour = null;
+                                            heldSameCount = 0;
                                         }
                                     } finally {
                                         img.close();

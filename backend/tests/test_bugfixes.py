@@ -911,3 +911,14 @@ def test_vieneu_line_becomes_mp3_with_the_requested_speed(monkeypatch, tmp_path)
     asyncio.run(synthesize_edge_tts("Xin chào", "vi-VN-HoaiMyNeural", 4, 25, out))
     assert 0.75 < tts_service.probe_audio_duration(out) < 0.9
     assert not out.with_suffix(".wav").exists()
+
+
+def test_band_filter_in_blocks_matches_whole_signal():
+    import numpy as np
+
+    sr = 16000
+    audio = np.random.default_rng(1).normal(0, 0.1, sr * 10).astype(np.float32)
+    gain = lambda f: ((f >= 180.0) & (f <= 3800.0)).astype(np.float32)
+    whole = stt_service._band_filter(audio, sr, gain, n_fft=1 << 19)  # một khối duy nhất
+    blocks = stt_service._band_filter(audio, sr, gain, n_fft=1 << 16)  # nhiều khối
+    assert float(np.sqrt(np.mean((whole - blocks) ** 2))) < 1e-3

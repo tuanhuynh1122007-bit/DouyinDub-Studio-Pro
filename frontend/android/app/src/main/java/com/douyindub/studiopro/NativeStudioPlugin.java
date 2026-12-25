@@ -78,6 +78,19 @@ public class NativeStudioPlugin extends Plugin {
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
 
+    /** OutOfMemoryError không phải Exception: không bắt ở đây thì cả app tắt ngang. */
+    private void runSafe(PluginCall call, Runnable task) {
+        executor.execute(() -> {
+            try {
+                task.run();
+            } catch (OutOfMemoryError e) {
+                call.reject("Điện thoại hết bộ nhớ khi xử lý video này. Hãy đóng bớt ứng dụng rồi thử lại.");
+            } catch (Throwable e) {
+                call.reject("Lỗi xử lý trên máy: " + e);
+            }
+        });
+    }
+
     private final OkHttpClient httpClient = new OkHttpClient.Builder()
             .connectTimeout(25, TimeUnit.SECONDS)
             .readTimeout(90, TimeUnit.SECONDS)
@@ -145,7 +158,7 @@ public class NativeStudioPlugin extends Plugin {
 
     @PluginMethod
     public void analyzeAudioNative(PluginCall call) {
-        executor.execute(() -> {
+        runSafe(call, () -> {
             try {
                 String srcRelPath = call.getString("srcRelPath", "");
                 String pcmRelPath = call.getString("pcmRelPath", "");
@@ -194,7 +207,7 @@ public class NativeStudioPlugin extends Plugin {
 
     @PluginMethod
     public void readAudioSlicesWavBase64(PluginCall call) {
-        executor.execute(() -> {
+        runSafe(call, () -> {
             try {
                 String pcmRelPath = call.getString("pcmRelPath", "");
                 JSONArray slicesJson = call.getArray("slices");
@@ -224,7 +237,7 @@ public class NativeStudioPlugin extends Plugin {
 
     @PluginMethod
     public void transcribeGeminiBatchNative(PluginCall call) {
-        executor.execute(() -> {
+        runSafe(call, () -> {
             try {
                 String pcmRelPath = call.getString("pcmRelPath", "");
                 String adtsRelPath = call.getString("adtsRelPath", "");
@@ -311,7 +324,7 @@ public class NativeStudioPlugin extends Plugin {
 
     @PluginMethod
     public void buildDubPreviewWavNative(PluginCall call) {
-        executor.execute(() -> {
+        runSafe(call, () -> {
             try {
                 String dstRelPath = call.getString("dstRelPath", "");
                 double totalDurationSec = call.getDouble("totalDurationSec", 10.0);
@@ -346,8 +359,73 @@ public class NativeStudioPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void mixFinalAudioWavNative(PluginCall call) {
+        runSafe(call, () -> {
+            try {
+                String origRelPath = call.getString("origRelPath", "");
+                String dstRelPath = call.getString("dstRelPath", "");
+                double totalDurationSec = call.getDouble("totalDurationSec", 10.0);
+                int sampleRate = call.getInt("sampleRate", 24000);
+                double origVol = call.getDouble("originalVolume", 0.22);
+                double dubVol = call.getDouble("dubVolume", 1.05);
+                boolean autoDuck = Boolean.TRUE.equals(call.getBoolean("autoDucking", true));
+                double duckLvl = call.getDouble("duckingLevel", 0.25);
+                JSONArray items = call.getArray("placements");
+
+                File origWav = (origRelPath != null && !origRelPath.isEmpty())
+                        ? resolveSafeFile(origRelPath, false) : null;
+                File outWav = resolveSafeFile(dstRelPath, true);
+                List<NativeAudioAnalyzer.DubPlacement> placements = new ArrayList<>();
+                if (items != null) {
+                    for (int i = 0; i < items.length(); i++) {
+                        JSONObject o = items.optJSONObject(i);
+                        if (o == null) continue;
+                        String absOrRel = o.optString("path", "");
+                        double startSec = Math.max(0.0, o.optDouble("start", 0.0));
+                        if (absOrRel.isEmpty()) continue;
+                        File wf = absOrRel.startsWith("/") ? new File(absOrRel) : resolveSafeFile(absOrRel, false);
+                        if (wf.exists()) {
+                            placements.add(new NativeAudioAnalyzer.DubPlacement(wf, Math.round(startSec * sampleRate)));
+                        }
+                    }
+                }
+
+                long totalSamples = NativeAudioAnalyzer.mixFinalAudioWavStreaming(
+                        origWav, outWav, totalDurationSec, sampleRate, placements,
+                        origVol, dubVol, autoDuck, duckLvl
+                );
+                JSObject ret = new JSObject();
+                ret.put("path", outWav.getAbsolutePath());
+                ret.put("totalSamples", totalSamples);
+                ret.put("sampleRate", sampleRate);
+                call.resolve(ret);
+            } catch (Exception e) {
+                call.reject("mixFinalAudioWavNative failed: " + e.getMessage(), e);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void readAudioWavChunkBase64(PluginCall call) {
+        runSafe(call, () -> {
+            try {
+                String relPath = call.getString("relPath", "");
+                long sampleOffset = call.getData().optLong("sampleOffset", 0L);
+                int sampleCount = call.getInt("sampleCount", 240000);
+                File wavFile = resolveSafeFile(relPath, false);
+                String b64 = NativeAudioAnalyzer.readWavPcm16ChunkBase64(wavFile, sampleOffset, sampleCount);
+                JSObject ret = new JSObject();
+                ret.put("base64", b64);
+                call.resolve(ret);
+            } catch (Exception e) {
+                call.reject("readAudioWavChunkBase64 failed: " + e.getMessage(), e);
+            }
+        });
+    }
+
+    @PluginMethod
     public void detectPitchBatchNative(PluginCall call) {
-        executor.execute(() -> {
+        runSafe(call, () -> {
             try {
                 String srcRelPath = call.getString("srcRelPath", "");
                 String pcmRelPath = call.getString("pcmRelPath", "");
@@ -383,7 +461,7 @@ public class NativeStudioPlugin extends Plugin {
 
     @PluginMethod
     public void extractOcrSubtitlesNative(PluginCall call) {
-        executor.execute(() -> {
+        runSafe(call, () -> {
             try {
                 String srcRelPath = call.getString("srcRelPath", "");
                 String language = call.getString("language", "zh");
@@ -541,7 +619,7 @@ public class NativeStudioPlugin extends Plugin {
 
         emitImportProgress(6, "Đang nhập trực tiếp video gốc tốc độ cao...");
 
-        executor.execute(() -> {
+        runSafe(call, () -> {
             String projectId = UUID.randomUUID().toString().replace("-", "").substring(0, 10);
             ContentResolver resolver = getContext().getContentResolver();
             String displayName = "Video từ điện thoại";
@@ -720,7 +798,7 @@ public class NativeStudioPlugin extends Plugin {
 
     @PluginMethod
     public void httpRequest(PluginCall call) {
-        executor.execute(() -> {
+        runSafe(call, () -> {
             try {
                 String url = call.getString("url", "");
                 String method = call.getString("method", "GET").toUpperCase();
@@ -768,7 +846,7 @@ public class NativeStudioPlugin extends Plugin {
 
     @PluginMethod
     public void downloadToAppFile(PluginCall call) {
-        executor.execute(() -> {
+        runSafe(call, () -> {
             try {
                 String url = call.getString("url", "");
                 String relPath = call.getString("relPath", "");
@@ -810,7 +888,7 @@ public class NativeStudioPlugin extends Plugin {
 
     @PluginMethod
     public void writeAppFileAtPosition(PluginCall call) {
-        executor.execute(() -> {
+        runSafe(call, () -> {
             try {
                 String relPath = call.getString("relPath", "");
                 String b64 = call.getString("base64", "");
@@ -866,7 +944,7 @@ public class NativeStudioPlugin extends Plugin {
 
     @PluginMethod
     public void extractAudioToWav16BitMono(PluginCall call) {
-        executor.execute(() -> {
+        runSafe(call, () -> {
             MediaExtractor extractor = new MediaExtractor();
             MediaCodec codec = null;
             try {
@@ -1047,7 +1125,7 @@ public class NativeStudioPlugin extends Plugin {
 
     @PluginMethod
     public void writeAppFileBase64(PluginCall call) {
-        executor.execute(() -> {
+        runSafe(call, () -> {
             try {
                 String relPath = call.getString("relPath", "");
                 String b64 = call.getString("base64", "");
@@ -1076,7 +1154,7 @@ public class NativeStudioPlugin extends Plugin {
 
     @PluginMethod
     public void readAppFileBase64(PluginCall call) {
-        executor.execute(() -> {
+        runSafe(call, () -> {
             try {
                 String relPath = call.getString("relPath", "");
                 File inFile = resolveSafeFile(relPath, false);
@@ -1105,7 +1183,7 @@ public class NativeStudioPlugin extends Plugin {
 
     @PluginMethod
     public void deleteAppPath(PluginCall call) {
-        executor.execute(() -> {
+        runSafe(call, () -> {
             try {
                 String relPath = call.getString("relPath", "");
                 File target = resolveSafeFile(relPath, false);
@@ -1134,7 +1212,7 @@ public class NativeStudioPlugin extends Plugin {
 
     @PluginMethod
     public void edgeTtsSynthesize(PluginCall call) {
-        executor.execute(() -> {
+        runSafe(call, () -> {
             try {
                 String wssUrl = call.getString("wssUrl", "");
                 String configMsg = call.getString("configMsg", "");
@@ -1245,7 +1323,7 @@ public class NativeStudioPlugin extends Plugin {
 
     @PluginMethod
     public void saveFileToPublicDownloads(PluginCall call) {
-        executor.execute(() -> {
+        runSafe(call, () -> {
             try {
                 String relPath = call.getString("relPath", "");
                 String fileName = call.getString("fileName", "DouyinDub_Output.mp4");

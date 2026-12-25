@@ -195,7 +195,8 @@ function seekVideoTo(video, timeSec) {
 export async function renderMp4OnDevice({
   videoSrcUrl,
   project,
-  mixedAudioPcm,
+  mixedAudioPcm = null,
+  mixedAudioStream = null,
   audioSampleRate = 24000,
   onProgress,
   streamWriter = null,
@@ -260,7 +261,8 @@ export async function renderMp4OnDevice({
 
     if (audioSup?.supported) {
       const totalFramesEst = Math.max(1, Math.ceil(duration * fps))
-      const totalAudioChunksEst = Math.max(1, Math.ceil(mixedAudioPcm.length / 1024))
+      const totalAudioSamples = mixedAudioStream?.totalSamples ?? (mixedAudioPcm?.length || 0)
+      const totalAudioChunksEst = Math.max(1, Math.ceil(totalAudioSamples / 1024))
       let writeChain = Promise.resolve()
       let target
       let fastStartOpt = 'in-memory'
@@ -320,25 +322,52 @@ export async function renderMp4OnDevice({
         bitrate: 128_000,
       })
 
-      // Encode mixed audio track first in 1024-sample AAC frames
+      // Encode mixed audio track first in 1024-sample AAC frames (streaming chunks keep WebView RAM < 2MB!)
       onProgress?.(12, 'Đang trộn & mã hóa âm thanh AAC Auto-Ducking...')
       const chunkFrames = 1024
-      for (let off = 0; off < mixedAudioPcm.length; off += chunkFrames) {
-        if (encError) throw encError
-        const slice = mixedAudioPcm.subarray(off, Math.min(mixedAudioPcm.length, off + chunkFrames))
-        const tsUs = Math.round((off / audioSampleRate) * 1_000_000)
-        const ad = new window.AudioData({
-          format: 'f32',
-          sampleRate: audioSampleRate,
-          numberOfFrames: slice.length,
-          numberOfChannels: 1,
-          timestamp: tsUs,
-          data: slice,
-        })
-        aEncoder.encode(ad)
-        ad.close()
-        if (aEncoder.encodeQueueSize > 32) {
-          await new Promise((r) => setTimeout(r, 4))
+      if (mixedAudioStream && typeof mixedAudioStream.readChunk === 'function') {
+        const readWin = audioSampleRate * 15
+        for (let winOff = 0; winOff < totalAudioSamples; winOff += readWin) {
+          const want = Math.min(readWin, totalAudioSamples - winOff)
+          const buf = await mixedAudioStream.readChunk(winOff, want)
+          if (!buf || !buf.length) break
+          for (let off = 0; off < buf.length; off += chunkFrames) {
+            if (encError) throw encError
+            const slice = buf.subarray(off, Math.min(buf.length, off + chunkFrames))
+            const tsUs = Math.round(((winOff + off) / audioSampleRate) * 1_000_000)
+            const ad = new window.AudioData({
+              format: 'f32',
+              sampleRate: audioSampleRate,
+              numberOfFrames: slice.length,
+              numberOfChannels: 1,
+              timestamp: tsUs,
+              data: slice,
+            })
+            aEncoder.encode(ad)
+            ad.close()
+            if (aEncoder.encodeQueueSize > 32) {
+              await new Promise((r) => setTimeout(r, 4))
+            }
+          }
+        }
+      } else {
+        for (let off = 0; off < mixedAudioPcm.length; off += chunkFrames) {
+          if (encError) throw encError
+          const slice = mixedAudioPcm.subarray(off, Math.min(mixedAudioPcm.length, off + chunkFrames))
+          const tsUs = Math.round((off / audioSampleRate) * 1_000_000)
+          const ad = new window.AudioData({
+            format: 'f32',
+            sampleRate: audioSampleRate,
+            numberOfFrames: slice.length,
+            numberOfChannels: 1,
+            timestamp: tsUs,
+            data: slice,
+          })
+          aEncoder.encode(ad)
+          ad.close()
+          if (aEncoder.encodeQueueSize > 32) {
+            await new Promise((r) => setTimeout(r, 4))
+          }
         }
       }
       await aEncoder.flush()
@@ -485,10 +514,15 @@ export async function renderMp4OnDevice({
 
   // Fallback for older WebViews without WebCodecs: realtime MediaRecorder
   onProgress?.(15, 'Đang xuất video qua trình ghi tích hợp...')
+  let fallbackAudioPcm = mixedAudioPcm
+  if (!fallbackAudioPcm && mixedAudioStream && typeof mixedAudioStream.readAll === 'function') {
+    fallbackAudioPcm = await mixedAudioStream.readAll()
+  }
+  if (!fallbackAudioPcm) fallbackAudioPcm = new Float32Array(audioSampleRate)
   const AudioCtx = window.AudioContext || window.webkitAudioContext
   const actx = new AudioCtx({ sampleRate: audioSampleRate })
-  const audioBuf = actx.createBuffer(1, mixedAudioPcm.length, audioSampleRate)
-  audioBuf.copyToChannel(mixedAudioPcm, 0)
+  const audioBuf = actx.createBuffer(1, fallbackAudioPcm.length, audioSampleRate)
+  audioBuf.copyToChannel(fallbackAudioPcm, 0)
   const dest = actx.createMediaStreamDestination()
   const bufSrc = actx.createBufferSource()
   bufSrc.buffer = audioBuf

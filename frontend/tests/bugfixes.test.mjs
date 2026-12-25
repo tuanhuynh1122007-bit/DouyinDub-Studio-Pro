@@ -406,3 +406,129 @@ test('mobile offline listening runs in a worker, not on the screen thread', asyn
     globalThis.Worker = RealWorker
   }
 })
+
+test('transcribeIslandsMobile reports lines lost when Gemini rejects some batches', async () => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js')
+  const islands = Array.from({ length: 40 }, (_, i) => ({ start: i, end: i + 1 }))
+  let missing = 0
+  const segs = await transcribeIslandsMobile({
+    islands,
+    settings: { gemini_api_key: 'k' },
+    nativeGeminiAudioBatch: async ({ slices }) =>
+      slices[0].start === 0
+        ? { status: 200, text: JSON.stringify({ candidates: [{ content: { parts: [{ text: '[{"idx":0,"text":"你好"}]' }] } }] }) }
+        : { status: 403, text: 'denied' },
+    onMissing: (n) => (missing = n),
+  })
+  assert.equal(segs.length, 1)
+  assert.equal(missing, 30)
+})
+
+test('mixFinalAudioTrack gives the same result for 16-bit and float input, with ducking and limiter', async () => {
+  const { mixFinalAudioTrack } = await import('../src/mobile/audioDsp.js')
+  const i16 = Int16Array.from({ length: 4000 }, (_, i) => Math.round(30000 * Math.sin(i / 7)))
+  const f32 = Float32Array.from(i16, (v) => v / 32768)
+  const run = (orig, dub) =>
+    mixFinalAudioTrack({ originalPcm: orig, dubSegmentsPcm: [{ start: 0.1, pcm: dub }], totalDurationSec: 0.5, sr: 8000, audioMix: { original_volume: 0.9 } })
+  const a = run(i16, i16.subarray(0, 800))
+  assert.deepEqual(a, run(f32, f32.subarray(0, 800)))
+  assert.ok(a.every((v) => Math.abs(v) <= 0.9601))
+})
+
+test('transcribeIslandsMobile stops early when Gemini cannot be reached at all', async (t) => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js')
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const firstClips = new Set()
+  let settled = false
+  const run = transcribeIslandsMobile({
+    islands: Array.from({ length: 400 }, (_, i) => ({ start: i, end: i + 1 })),
+    settings: { gemini_api_key: 'k' },
+    nativeGeminiAudioBatch: async ({ slices }) => {
+      firstClips.add(slices[0].start)
+      throw new Error('Unable to resolve host')
+    },
+  }).then(() => null, (e) => e).finally(() => (settled = true))
+  for (let i = 0; i < 400 && !settled; i++) {
+    for (let k = 0; k < 30; k++) await Promise.resolve()
+    t.mock.timers.tick(2000)
+  }
+  const err = await run
+  assert.ok(err instanceof Error)
+  assert.equal(firstClips.size, 4) // 4 lô đầu chạy song song, 8 lô còn lại không được gửi
+})
+
+test('transcribeIslandsMobile lazily invokes Whisper fallback when Gemini drops tail batches', async () => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js?lazy=1')
+  const RealWorker = globalThis.Worker
+  globalThis.Worker = class {
+    postMessage() {
+      queueMicrotask(() => this.onmessage({ data: { text: '救回来的台词' } }))
+    }
+    terminate() {}
+  }
+  let loaded = false
+  let missing = 0
+  try {
+    const islands = Array.from({ length: 40 }, (_, i) => ({ start: i, end: i + 1 }))
+    const segs = await transcribeIslandsMobile({
+      islands,
+      settings: { gemini_api_key: 'k' },
+      loadFallbackPcm: async () => {
+        loaded = true
+        return new Float32Array(40 * 16000)
+      },
+      nativeGeminiAudioBatch: async ({ slices }) =>
+        slices[0].start === 0
+          ? { status: 200, text: JSON.stringify({ candidates: [{ content: { parts: [{ text: '[{"idx":0,"text":"你好"}]' }] } }] }) }
+          : { status: 403, text: 'denied' },
+      onMissing: (n) => (missing = n),
+    })
+    assert.equal(loaded, true)
+    assert.equal(missing, 0)
+    assert.equal(segs.length, 31)
+    assert.equal(segs[1].source_text, '救回来的台词')
+  } finally {
+    globalThis.Worker = RealWorker
+  }
+})
+
+test('translateSegmentsMobile cross-falls back from Gemini to custom OpenAI-compatible router', async () => {
+  const { translateSegmentsMobile } = await import('../src/mobile/mobileTranslator.js?cross=1')
+  const called = []
+  const failed = []
+  const out = await translateSegmentsMobile({
+    segments: [{ id: 's1', index: 1, start: 0, end: 3, source_text: '我们走吧', vi_text: '' }],
+    sourceLanguage: 'zh',
+    settings: {
+      translation_provider: 'auto',
+      gemini_api_key: 'g-key',
+      openai_api_key: 'o-key',
+      openai_base_url: 'https://my-router.example.com/v1',
+    },
+    nativeHttp: async ({ url }) => {
+      called.push(url)
+      if (url.includes('generativelanguage')) return { status: 403, text: 'quota disabled' }
+      return {
+        status: 200,
+        text: JSON.stringify({
+          choices: [{ message: { content: '[{"id":"s1","vi_text":"Chúng ta đi thôi"}]' } }],
+        }),
+      }
+    },
+    failed,
+  })
+  assert.deepEqual(failed, [])
+  assert.ok(called.some((u) => u.includes('my-router.example.com')))
+  assert.match(out[0].vi_text, /đi thôi/i)
+})
+
+test('restoreChosenViVoice restores legacy backup voices and preset id has no typo space', async () => {
+  const { restoreChosenViVoice, VOICE_PRESETS_LIST } = await import('../src/mobile/edgeTtsProtocol.js')
+  assert.ok(VOICE_PRESETS_LIST.some((p) => p.id === 'zh_female_lively'))
+  const restored = restoreChosenViVoice(
+    { id: '1', gender: 'male', voice_name: 'en-US-AndrewMultilingualNeural', voice_preset: 'male_story' },
+    { default_male_preset: 'male_natural' }
+  )
+  assert.equal(restored.voice_name, 'vi-VN-NamMinhNeural')
+  assert.equal(restored.voice_preset, 'male_story')
+})
