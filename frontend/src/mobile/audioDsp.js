@@ -570,6 +570,13 @@ export function encodeWav16BitMono(pcm, sr = 16000) {
   return new Uint8Array(buf)
 }
 
+// Câu đã mất giọng lồng (tts_file rỗng) vẫn còn đường dẫn file cũ trong dự án: không được trộn vào
+export function dubPlacements(segments, segPaths = {}) {
+  return (segments || [])
+    .filter((s) => s.tts_file && segPaths[s.id])
+    .map((s) => ({ path: segPaths[s.id], start: Number(s.start) || 0 }))
+}
+
 export function mixFinalAudioTrack({
   originalPcm,
   dubSegmentsPcm,

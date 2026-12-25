@@ -15,6 +15,7 @@ import {
   encodeWav16BitMono,
   estimateSegmentPitchAndGender,
   mixFinalAudioTrack,
+  dubPlacements,
   readMonoWav16FromUrl,
   readWav16SamplesFromUrl,
   timeStretchWsola,
@@ -1147,8 +1148,8 @@ export const standaloneApi = {
           const speechHints = Array.isArray(audioAnalysis?.islands) ? audioAnalysis.islands : []
           // Stage 2 (100% overlapped): Cloud ADTS HTTP/2 STT runs while Speech-Guided Hardware OCR jumps silent gaps!
           let sttError = null
-          // Giới hạn OCR tỉ lệ theo độ dài video (45s..240s) để video 15-60 phút không bị cắt cụt nửa sau
-          const ocrBudgetMs = Math.round(Math.min(240, Math.max(45, (proj.duration || 60) * 0.4))) * 1000
+          // Chữ phụ đề chỉ là phần phụ: quá giờ thì lấy phần đã quét, không bắt người dùng đợi
+          const ocrBudgetMs = Math.round(Math.min(90, Math.max(30, (proj.duration || 60) * 0.4))) * 1000
           const ocrStarted = Date.now()
           muteNative = true
           let [audioSegs, ocrSegsRaw] = await Promise.all([
@@ -1322,8 +1323,8 @@ export const standaloneApi = {
     const sampleText = (text || '').trim() || samples[localePrefix] || samples['vi-VN']
     const cacheKey = `${voiceName}|${pitchHz}|${ratePct}|${sampleText}`
     if (!standaloneApi._previewCache) standaloneApi._previewCache = new Map()
-    const cachedUrl = standaloneApi._previewCache.get(cacheKey)
-    if (cachedUrl) return cachedUrl
+    const cached = standaloneApi._previewCache.get(cacheKey)
+    if (cached) return URL.createObjectURL(cached)
 
     let h = 0
     for (let i = 0; i < cacheKey.length; i++) h = ((h << 5) - h + cacheKey.charCodeAt(i)) | 0
@@ -1335,9 +1336,9 @@ export const standaloneApi = {
       tempKey: `preview_${(h >>> 0).toString(36)}`,
     })
     const wav = encodeWav16BitMono(pcm, 24000)
-    const blobUrl = URL.createObjectURL(new Blob([wav], { type: 'audio/wav' }))
-    standaloneApi._previewCache.set(cacheKey, blobUrl)
-    return blobUrl
+    const blob = new Blob([wav], { type: 'audio/wav' })
+    standaloneApi._previewCache.set(cacheKey, blob)
+    return URL.createObjectURL(blob)
   },
 
   async generateAllTts(id) {
@@ -1457,22 +1458,21 @@ export const standaloneApi = {
       let mixedAudioStream = null
       const origWavRel = `projects/${id}/audio_${sr}.wav`
       const mixedWavRel = `projects/${id}/mixed_${sr}.wav`
-      const placements = (fresh.segments || [])
-        .map((seg) => ({
-          path: fresh._native_paths?.segs?.[seg.id] || '',
-          start: Number(seg.start) || 0,
-        }))
-        .filter((p) => p.path)
+      const placements = dubPlacements(fresh.segments, fresh._native_paths?.segs)
+
+      const wantOrigAudio = fresh.has_audio !== false && Number(fresh.audio_mix?.original_volume ?? 0.22) > 0
 
       if (typeof NativeStudio.mixFinalAudioWavNative === 'function' && typeof NativeStudio.readAudioWavChunkBase64 === 'function') {
         try {
-          await NativeStudio.extractAudioToWav16BitMono({
-            srcRelPath: `projects/${id}/source.mp4`,
-            dstRelPath: origWavRel,
-            targetSampleRate: sr,
-          }).catch(() => null)
+          if (wantOrigAudio) {
+            await NativeStudio.extractAudioToWav16BitMono({
+              srcRelPath: `projects/${id}/source.mp4`,
+              dstRelPath: origWavRel,
+              targetSampleRate: sr,
+            })
+          }
           const mixRes = await NativeStudio.mixFinalAudioWavNative({
-            origRelPath: origWavRel,
+            origRelPath: wantOrigAudio ? origWavRel : '',
             dstRelPath: mixedWavRel,
             totalDurationSec: fresh.duration || 10,
             sampleRate: sr,
@@ -1512,7 +1512,10 @@ export const standaloneApi = {
       }
 
       if (!mixedAudioStream) {
-        const origPcm = await extractProjectAudioPcm(id, sr, readWav16SamplesFromUrl).catch(() => new Float32Array(0))
+        const origPcm = await extractProjectAudioPcm(id, sr, readWav16SamplesFromUrl).catch((e) => {
+          if (fresh.has_audio === false || Number(fresh.audio_mix?.original_volume ?? 0.22) <= 0) return new Float32Array(0)
+          throw new Error(`Không tách được tiếng gốc của video (${e?.message || e}). Muốn xuất chỉ có giọng lồng thì đặt âm lượng gốc về 0.`)
+        })
         const dubSegsPcm = []
         for (const seg of fresh.segments || []) {
           const segAbs = fresh._native_paths?.segs?.[seg.id]

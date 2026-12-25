@@ -440,9 +440,11 @@ test('transcribeIslandsMobile stops early when Gemini cannot be reached at all',
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
   const firstClips = new Set()
   let settled = false
+  let loaded = false // mất mạng không được lẳng lặng chuyển cả video sang Whisper
   const run = transcribeIslandsMobile({
     islands: Array.from({ length: 400 }, (_, i) => ({ start: i, end: i + 1 })),
     settings: { gemini_api_key: 'k' },
+    loadFallbackPcm: async () => ((loaded = true), new Float32Array(16000)),
     nativeGeminiAudioBatch: async ({ slices }) => {
       firstClips.add(slices[0].start)
       throw new Error('Unable to resolve host')
@@ -453,7 +455,8 @@ test('transcribeIslandsMobile stops early when Gemini cannot be reached at all',
     t.mock.timers.tick(2000)
   }
   const err = await run
-  assert.ok(err instanceof Error)
+  assert.match(err.message, /Không kết nối được/)
+  assert.equal(loaded, false)
   assert.equal(firstClips.size, 4) // 4 lô đầu chạy song song, 8 lô còn lại không được gửi
 })
 
@@ -531,4 +534,40 @@ test('restoreChosenViVoice restores legacy backup voices and preset id has no ty
   )
   assert.equal(restored.voice_name, 'vi-VN-NamMinhNeural')
   assert.equal(restored.voice_preset, 'male_story')
+})
+
+test('transcribeIslandsMobile reports a bad Gemini key instead of sending every line to Whisper', async () => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js?badkey=1')
+  let loaded = false
+  await assert.rejects(
+    transcribeIslandsMobile({
+      islands: Array.from({ length: 40 }, (_, i) => ({ start: i, end: i + 1 })),
+      settings: { gemini_api_key: 'sai' },
+      loadFallbackPcm: async () => ((loaded = true), new Float32Array(16000)),
+      nativeGeminiAudioBatch: async () => ({ status: 403, text: 'denied' }),
+    }),
+    /Khóa Gemini không dùng được/
+  )
+  assert.equal(loaded, false)
+})
+
+test('translateSegmentsMobile moves to Gemini when the OpenAI router answers with an HTTP error', async () => {
+  const { translateSegmentsMobile } = await import('../src/mobile/mobileTranslator.js?oaerr=1')
+  const out = await translateSegmentsMobile({
+    segments: [{ id: 's1', index: 1, start: 0, end: 3, source_text: '我们走吧' }],
+    sourceLanguage: 'zh',
+    settings: { translation_provider: 'openai', openai_api_key: 'o', gemini_api_key: 'g', openai_base_url: 'https://r.example/v1' },
+    nativeHttp: async ({ url }) =>
+      url.includes('generativelanguage')
+        ? { status: 200, text: JSON.stringify({ candidates: [{ content: { parts: [{ text: '[{"id":"s1","vi_text":"Chúng ta đi thôi"}]' }] } }] }) }
+        : { status: 500, text: '{"error":"x"}' },
+    failed: [],
+  })
+  assert.match(out[0].vi_text, /đi thôi/i)
+})
+
+test('dubPlacements leaves out the old audio of lines that no longer have a dub', async () => {
+  const { dubPlacements } = await import('../src/mobile/audioDsp.js')
+  const segments = [{ id: 'a', start: 1, tts_file: 'tts/a.wav' }, { id: 'b', start: 2, tts_file: null }, { id: 'c', start: 3, tts_file: 'tts/c.wav' }]
+  assert.deepEqual(dubPlacements(segments, { a: '/x/a.wav', b: '/x/b.wav' }), [{ path: '/x/a.wav', start: 1 }])
 })

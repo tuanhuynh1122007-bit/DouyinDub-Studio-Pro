@@ -976,7 +976,9 @@ export async function transcribeIslandsMobile({
   // Tier 2 (Zero-Key Free or Lazy Fallback for remaining failed clips on 15m+ videos): On-Device Whisper ONNX
   const fallbackSegments = []
   let activePcm16k = pcm16k
-  if (failedIslands.length > 0 && (!activePcm16k || activePcm16k.length === 0) && typeof loadFallbackPcm === 'function') {
+  // Chỉ nghe bù khi Gemini đã nghe được một phần. Hỏng hẳn (khóa sai, mất mạng) thì báo lỗi ngay,
+  // không lẳng lặng bắt điện thoại chạy Whisper cho cả video
+  if (failedIslands.length > 0 && geminiSegments.length > 0 && (!activePcm16k || activePcm16k.length === 0) && typeof loadFallbackPcm === 'function') {
     try {
       onProgress?.(82, `Đang nạp âm thanh cục bộ để Whisper nghe bù ${failedIslands.length} đoạn còn sót...`)
       activePcm16k = await loadFallbackPcm()
@@ -1244,6 +1246,7 @@ export async function translateSegmentsMobile({
           messages: [{ role: 'user', content: promptText }],
         }),
       })
+      if (r.status >= 400) throw new Error(`OpenAI HTTP ${r.status}`)
       const j = JSON.parse(r.text || '{}')
       return j?.choices?.[0]?.message?.content || ''
     }
