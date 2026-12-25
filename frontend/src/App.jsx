@@ -258,8 +258,10 @@ export default function App() {
       () => api.transcribe(pid, sourceLang, null, extractMode),
       async (job) => {
         if (job.result?.project) setProject(job.result.project)
-        setMediaVersion(Date.now())
         await refreshProjectList()
+        requestAnimationFrame(() => {
+          playerApiRef.current?.wakeVideoDecoder?.()
+        })
         if (job.result?.warning) notify(job.result.warning, 'error')
         else notify('Đã tách phụ đề/lời thoại & nhận diện giọng Nam/Nữ!')
       },
@@ -290,6 +292,9 @@ export default function App() {
       async (job) => {
         if (job.result?.project) setProject(job.result.project)
         await refreshProjectList()
+        requestAnimationFrame(() => {
+          playerApiRef.current?.wakeVideoDecoder?.()
+        })
         const untranslated = job.result?.untranslated
         if (untranslated) notify(`Còn ${untranslated} câu chưa dịch được (giữ nguyên lời cũ). Bấm dịch lại sau ít phút.`, 'error')
         else notify(`Đã dịch xong sang ${langName} tự nhiên!`)
@@ -597,7 +602,9 @@ export default function App() {
       if (!isDesktop) {
         setMobileTab('player')
         requestAnimationFrame(() => {
-          playerApiRef.current?.seekAndPlay(startSec)
+          requestAnimationFrame(() => {
+            playerApiRef.current?.seekAndPlay(startSec)
+          })
         })
         return
       }
@@ -636,6 +643,15 @@ export default function App() {
       notify(e.message, 'error')
     }
   }
+
+  const handleActiveSegmentChange = useCallback(
+    (segId) => {
+      // Trên điện thoại khi đang xem video (không mở tab Phụ đề), không cần re-render toàn bộ App mỗi lần đổi câu
+      if (!isDesktop && mobileTab !== 'subtitles') return
+      setActiveSegmentId(segId)
+    },
+    [isDesktop, mobileTab]
+  )
 
   return (
     <div className="flex h-[100dvh] w-screen flex-col overflow-hidden bg-app text-slate-100">
@@ -697,6 +713,8 @@ export default function App() {
               <VideoCanvas
                 project={project}
                 mediaVersion={mediaVersion}
+                isVisible
+                onProjectUpdated={setProject}
                 selectedBoxId={selectedBoxId}
                 onSelectBox={setSelectedBoxId}
                 onUpdateBlurBox={handleUpdateBlurBox}
@@ -704,7 +722,7 @@ export default function App() {
                 showSubtitleGuide={controlTab === 'sub'}
                 onUploadFile={handleUploadFile}
                 playerApiRef={playerApiRef}
-                onActiveSegmentChange={setActiveSegmentId}
+                onActiveSegmentChange={handleActiveSegmentChange}
                 canvasExpanded={canvasExpanded}
                 onToggleCanvasExpand={() => setCanvasExpanded((v) => !v)}
                 onFullscreenChange={setPlayerFullscreen}
@@ -753,12 +771,20 @@ export default function App() {
       ) : (
         /* Mobile & Tablet Tabbed Studio View (< 1024px or Phone Landscape) */
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div className="landscape-compact-pad flex min-h-0 flex-1 flex-col overflow-hidden p-2 sm:p-2.5">
-            {/* Keep VideoCanvas mounted so Web Audio GainNodes & video playback persist across tabs & rotations */}
-            <div className={mobileTab === 'player' || playerFullscreen ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+          <div className="landscape-compact-pad relative flex min-h-0 flex-1 flex-col overflow-hidden p-2 sm:p-2.5">
+            {/* Keep VideoCanvas laid out in-viewport (never display:none!) so Android WebView NEVER destroys or suspends <video>'s hardware MediaCodec surface across tab switches */}
+            <div
+              className={
+                mobileTab === 'player' || playerFullscreen
+                  ? 'flex min-h-0 flex-1 flex-col'
+                  : 'pointer-events-none invisible absolute inset-0 -z-10 flex flex-col opacity-0'
+              }
+            >
               <VideoCanvas
                 project={project}
                 mediaVersion={mediaVersion}
+                isVisible={mobileTab === 'player' || playerFullscreen}
+                onProjectUpdated={setProject}
                 selectedBoxId={selectedBoxId}
                 onSelectBox={setSelectedBoxId}
                 onUpdateBlurBox={handleUpdateBlurBox}
@@ -766,7 +792,7 @@ export default function App() {
                 showSubtitleGuide={controlTab === 'sub'}
                 onUploadFile={handleUploadFile}
                 playerApiRef={playerApiRef}
-                onActiveSegmentChange={setActiveSegmentId}
+                onActiveSegmentChange={handleActiveSegmentChange}
                 canvasExpanded={false}
                 onToggleCanvasExpand={() => {}}
                 onFullscreenChange={setPlayerFullscreen}

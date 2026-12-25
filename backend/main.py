@@ -4,11 +4,13 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import uuid
 from pathlib import Path
 from typing import Iterator, Optional
 
 from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -37,7 +39,11 @@ from models.schemas import (
     TranslateRequest,
     VoicePreviewRequest,
 )
-from services.downloader import download_video_from_url, import_local_video_file
+from services.downloader import (
+    download_video_from_url,
+    ensure_browser_compatible_h264,
+    import_local_video_file,
+)
 from services.job_manager import job_manager
 from services.ocr_service import extract_ocr_subtitles
 from services.renderer import render_project_mp4
@@ -264,6 +270,32 @@ def get_project(project_id: str):
     return _load_project_or_http(project_id)
 
 
+PLAYABLE_VIDEO_NAME = "playable_h264.mp4"
+_playable_lock = threading.Lock()
+
+
+def _preview_video_path(source: Path, playable: Path) -> Path:
+    if playable.exists() and playable.stat().st_mtime >= source.stat().st_mtime:
+        return playable
+    return source
+
+
+@app.post("/api/projects/{project_id}/ensure-playable")
+def ensure_project_playable_video(project_id: str, force: int = 0):
+    project = _load_project_or_http(project_id)
+    project_dir = _safe_project_dir(project_id, create=False)
+    video_path = _safe_project_file(project_dir, project.source_video_file or "source.mp4")
+    if not video_path.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy video nguồn.")
+    playable = project_dir / PLAYABLE_VIDEO_NAME
+    # Ghi ra file riêng: video gốc giữ nguyên chất lượng, và Windows không cho đè file trình phát đang mở.
+    # Không lưu lại dự án: chuyển mã mất hàng phút, bản đọc lúc đầu đã cũ so với phụ đề vừa sửa.
+    with _playable_lock:
+        if _preview_video_path(video_path, playable) == playable:
+            return {"transcoded": False}
+        return {"transcoded": ensure_browser_compatible_h264(video_path, force=bool(force), output_path=playable)}
+
+
 @app.put("/api/projects/{project_id}")
 def save_project(project_id: str, payload: Project):
     pdir = _safe_project_dir(project_id, create=False)
@@ -355,7 +387,11 @@ async def upload_local_video(file: UploadFile = File(...)):
             f.write(chunk)
 
     try:
-        res = import_local_video_file(tmp_path, project_dir)
+        # Chuyển mã có thể mất hàng phút: chạy ở luồng riêng để cả app không đứng theo
+        res = await run_in_threadpool(import_local_video_file, tmp_path, project_dir)
+    except RuntimeError as exc:
+        shutil.rmtree(project_dir, ignore_errors=True)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -753,6 +789,8 @@ def get_source_video(project_id: str, request: Request):
     project = _load_project_or_http(project_id)
     pdir = _safe_project_dir(project_id, create=False)
     path = _safe_project_file(pdir, project.source_video_file or "source.mp4")
+    if path.exists():
+        path = _preview_video_path(path, pdir / PLAYABLE_VIDEO_NAME)
     return stream_media_file(request, path, "video/mp4")
 
 

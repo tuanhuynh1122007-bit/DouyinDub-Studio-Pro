@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import difflib
 import json
 import os
 import re
@@ -589,15 +590,28 @@ def _try_gemini_adts_batch_stt(
         'Return ONLY a valid JSON array: [{"idx": 0, "text": "..."}].'
     )
 
-    # Chia đều cho 4 luồng: video ngắn thì lô nhỏ, trả về nhanh hơn hẳn một lô 36
-    batch_size = max(10, min(36, -(-len(islands) // 4)))
-    indexed_islands = list(enumerate(islands))
-    batches = [indexed_islands[i : i + batch_size] for i in range(0, len(indexed_islands), batch_size)]
+    # Gom lô theo cả số cụm (<=56) và tổng thời lượng thoại (<=120s) cho tối đa 6 luồng HTTP/2
+    batch_size = max(10, min(56, -(-len(islands) // 4)))
+    max_batch_sec = 120.0
+    batches: list[list[tuple[int, tuple[float, float]]]] = []
+    cur_batch: list[tuple[int, tuple[float, float]]] = []
+    cur_sec = 0.0
+    for idx_i, (cs, ce) in enumerate(islands):
+        dur = max(0.2, ce - cs)
+        if cur_batch and (len(cur_batch) >= batch_size or cur_sec + dur > max_batch_sec):
+            batches.append(cur_batch)
+            cur_batch = []
+            cur_sec = 0.0
+        cur_batch.append((idx_i, (cs, ce)))
+        cur_sec += dur
+    if cur_batch:
+        batches.append(cur_batch)
 
     cooldown_lock = threading.Lock()
-    cooldown_until = 0.0
+    model_cooldowns: dict[str, float] = {}
     quota_since: Optional[float] = None
     done_batches = 0
+    done_clips = 0
     transcribed_map: dict[int, str] = {}
 
     def _slice_adts_b64(cs: float, ce: float) -> str:
@@ -610,69 +624,116 @@ def _try_gemini_adts_batch_stt(
         return base64.b64encode(adts_bytes[off0:off1]).decode("ascii")
 
     def _run_chunk(client: httpx.Client, chunk: list[tuple[int, tuple[float, float]]]) -> dict[int, str]:
-        nonlocal cooldown_until, quota_since
+        nonlocal quota_since
         parts: list[dict] = [{"text": prompt_hdr}]
         for loc_i, (_, (cs, ce)) in enumerate(chunk):
             parts.append({"text": f"Clip idx={loc_i} ({max(0.2, ce - cs):.1f}s):"})
             parts.append({"inlineData": {"mimeType": "audio/aac", "data": _slice_adts_b64(cs, ce)}})
 
-        body = {"contents": [{"role": "user", "parts": parts}]}
         last_err: Optional[Exception] = None
-        for model_id in models:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={api_key}"
-            max_tries = 5 if "flash" in model_id.lower() else 2
-            for attempt in range(max_tries):
-                with cooldown_lock:
-                    wait_now = cooldown_until - time.monotonic()
-                    if quota_since is not None and time.monotonic() - quota_since > GEMINI_QUOTA_PATIENCE_SEC:
+        dead_models: set[str] = set()
+        tries_by_model: dict[str, int] = {}
+
+        while True:
+            active = [
+                m
+                for m in models
+                if m not in dead_models and tries_by_model.get(m, 0) < (5 if "flash" in m.lower() else 2)
+            ]
+            if not active:
+                break
+
+            with cooldown_lock:
+                now = time.monotonic()
+                if quota_since is not None and now - quota_since > GEMINI_QUOTA_PATIENCE_SEC:
+                    raise RuntimeError("Gemini hết lượt (429)")
+                ready = [m for m in active if model_cooldowns.get(m, 0.0) <= now]
+                if ready:
+                    model_id = ready[0]
+                    wait_now = 0.0
+                else:
+                    model_id = min(active, key=lambda m: model_cooldowns.get(m, 0.0))
+                    wait_now = max(0.0, model_cooldowns.get(model_id, 0.0) - now)
+                    if quota_since is not None and (now + wait_now) - quota_since > GEMINI_QUOTA_PATIENCE_SEC:
                         raise RuntimeError("Gemini hết lượt (429)")
-                if wait_now > 0:
-                    time.sleep(wait_now)
-                try:
-                    resp = client.post(url, json=body)
-                except Exception as exc:
-                    last_err = exc
-                    time.sleep(min(10.0, 1.4 * (1.7 ** attempt)))
-                    continue
-                if 200 <= resp.status_code < 300:
-                    with cooldown_lock:
-                        quota_since = None
-                    cand_parts = (
-                        resp.json()
-                        .get("candidates", [{}])[0]
-                        .get("content", {})
-                        .get("parts", [])
-                    )
-                    raw_out = "".join(p.get("text", "") for p in cand_parts)
-                    arr = _extract_json_list_fast(raw_out)
-                    out: dict[int, str] = {}
-                    for it in arr:
-                        li = it.get("idx")
-                        if isinstance(li, int) and 0 <= li < len(chunk):
-                            out[chunk[li][0]] = str(it.get("text") or "").strip()
-                    return out
-                last_err = RuntimeError(f"Gemini HTTP {resp.status_code}")
-                if resp.status_code == 404:
-                    break
-                if resp.status_code not in (429, 500, 502, 503, 504):
-                    raise last_err
-                delay = min(28.0, (2.6 * (1.85 ** attempt)) if resp.status_code == 429 else (1.3 * (1.7 ** attempt)))
+
+            if wait_now > 0:
+                time.sleep(wait_now)
+                continue
+
+            attempt = tries_by_model.get(model_id, 0)
+            tries_by_model[model_id] = attempt + 1
+            gen_cfg = (
+                {"temperature": 0, "responseMimeType": "application/json"}
+                if "flash" in model_id.lower()
+                else {"temperature": 0}
+            )
+            body = {"contents": [{"role": "user", "parts": parts}], "generationConfig": gen_cfg}
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={api_key}"
+
+            try:
+                resp = client.post(url, json=body)
+            except Exception as exc:
+                last_err = exc
+                time.sleep(min(10.0, 1.4 * (1.7 ** attempt)))
+                continue
+
+            if 200 <= resp.status_code < 300:
+                with cooldown_lock:
+                    quota_since = None
+                    model_cooldowns.pop(model_id, None)
+                cand_parts = (
+                    resp.json()
+                    .get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [])
+                )
+                raw_out = "".join(p.get("text", "") for p in cand_parts)
+                arr = _extract_json_list_fast(raw_out)
+                out: dict[int, str] = {}
+                for it in arr:
+                    li = it.get("idx")
+                    if isinstance(li, int) and 0 <= li < len(chunk):
+                        out[chunk[li][0]] = str(it.get("text") or "").strip()
+                return out
+
+            resp_txt = resp.text or ""
+            last_err = RuntimeError(f"Gemini HTTP {resp.status_code}")
+            if (
+                resp.status_code == 400
+                and "flash" not in model_id.lower()
+                and "api key" not in resp_txt.lower()
+                and len(models) > 1
+            ):
+                dead_models.add(model_id)
+                continue
+            if resp.status_code == 404 or (resp.status_code == 429 and "perday" in resp_txt.lower()):
+                dead_models.add(model_id)
+                continue
+            if resp.status_code not in (429, 500, 502, 503, 504):
+                raise last_err
+
+            delay = min(28.0, (2.6 * (1.85 ** attempt)) if resp.status_code == 429 else (1.3 * (1.7 ** attempt)))
+            with cooldown_lock:
+                now2 = time.monotonic()
                 if resp.status_code == 429:
-                    with cooldown_lock:
-                        quota_since = quota_since or time.monotonic()
-                        cooldown_until = max(cooldown_until, time.monotonic() + delay)
-                time.sleep(delay)
+                    quota_since = quota_since or now2
+                model_cooldowns[model_id] = max(model_cooldowns.get(model_id, 0.0), now2 + delay)
+
         raise last_err or RuntimeError("Gemini STT batch failed")
 
-    with httpx.Client(timeout=120.0) as client:
+    limits = httpx.Limits(max_connections=10, max_keepalive_connections=8)
+    with httpx.Client(timeout=120.0, limits=limits) as client:
         def _worker_batch(chunk: list[tuple[int, tuple[float, float]]]) -> None:
-            nonlocal done_batches
+            nonlocal done_batches, done_clips
             try:
                 res = _run_chunk(client, chunk)
                 with cooldown_lock:
                     transcribed_map.update(res)
-            except Exception:
-                if len(chunk) > 6:
+            except Exception as err:
+                msg = str(err)
+                is_quota_or_auth = ("429" in msg) or any(f"HTTP {c}" in msg for c in (400, 401, 403))
+                if len(chunk) > 6 and not is_quota_or_auth:
                     mid = len(chunk) // 2
                     for sub in (chunk[:mid], chunk[mid:]):
                         try:
@@ -684,14 +745,30 @@ def _try_gemini_adts_batch_stt(
             finally:
                 with cooldown_lock:
                     done_batches += 1
+                    done_clips = min(len(islands), done_clips + len(chunk))
                     if progress_cb:
-                        done_clips = min(len(islands), done_batches * batch_size)
                         pct = int(18 + (done_batches / max(1, len(batches))) * 56)
                         progress_cb(pct, f"Đang nghe AI Turbo AAC 16kHz ({done_clips}/{len(islands)} cụm thoại)...")
 
-        workers = min(4, max(1, len(batches)))
+        workers = min(6, max(1, len(batches)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             list(pool.map(_worker_batch, batches))
+
+            # Nghe cả lô, Gemini đôi khi chép luôn lời của đoạn kế bên. Chữ dày quá mức người nói được
+            # thì hỏi lại riêng đoạn đó; hỏi riêng thì không còn gì để chép lẫn.
+            crowded = [i for i, t in transcribed_map.items() if _too_dense(t, islands[i])][:12]
+            if quota_since is not None:
+                crowded = []  # đang hết lượt thì đừng đợi thêm
+
+            def _ask_alone(i: int) -> None:
+                try:
+                    text = _run_chunk(client, [(i, islands[i])]).get(i)
+                except Exception:
+                    return
+                if text and len(text) < len(transcribed_map[i]):
+                    transcribed_map[i] = text
+
+            list(pool.map(_ask_alone, crowded))
 
     transcribed_map = {i: t for i, t in transcribed_map.items() if t}
     missed = [i for i in range(len(islands)) if i not in transcribed_map]
@@ -699,6 +776,18 @@ def _try_gemini_adts_batch_stt(
         language if language not in ("auto", "", None) else None
     )
     return transcribed_map, missed, resolved_lang
+
+
+def _too_dense(text: str, island: tuple[float, float]) -> bool:
+    """Hơn 12 chữ Hán mỗi giây là nhanh hơn người nói được."""
+    units = len(_CJK_CHAR_RE.findall(text or ""))
+    return units >= 10 and units / max(0.2, island[1] - island[0]) > 12
+
+
+def _drop_prompt_echo(segments: list[Segment], prompt: Optional[str]) -> list[Segment]:
+    """Gặp đoạn chỉ có nhạc, Whisper hay chép lại chính câu gợi ý (initial_prompt) thành lời thoại."""
+    hint = _bare(prompt or "")
+    return [s for s in segments if len(_bare(s.source_text)) < 5 or _bare(s.source_text) not in hint]
 
 
 def _without_subtitled(
@@ -1139,6 +1228,7 @@ def transcribe_video(
                 )
                 prev_norms.append(norm)
 
+    segments = _drop_prompt_echo(segments, initial_prompt)
     segments = split_long_source_segments(segments, vocal_clean=vocal_clean, sr=sr)
 
     if log:
@@ -1339,6 +1429,62 @@ def _find_local_silence_split(
     return round(max(min_t, min(max_t, best_t)), 3)
 
 
+def _bare(text: str) -> str:
+    return re.sub(r"[\W_]+", "", text or "").lower()
+
+
+def _shared_chars(a: str, b: str) -> int:
+    return sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
+
+
+def _captions_match_speech(audio_segs: list[Segment], ocr_segs: list[Segment]) -> bool:
+    """Chữ trên hình có đúng là phụ đề của lời đang nói không (không phải biển hiệu, phụ đề song ngữ hay tiếng khác)."""
+    heard = shared = lines = 0
+    shown: dict[str, int] = {}
+    for a in audio_segs:
+        near = [o for o in ocr_segs if min(a.end, o.end) - max(a.start, o.start) > 0.1]
+        text = _bare(a.source_text)
+        if not near or not text:
+            continue
+        lines += 1
+        heard += len(text)
+        shared += _shared_chars(text, "".join(_bare(o.source_text) for o in near))
+        shown.update((o.id, len(_bare(o.source_text))) for o in near)
+    return lines >= 4 and shared >= 0.6 * heard and sum(shown.values()) <= 1.6 * heard
+
+
+def _captions_first(
+    audio_segs: list[Segment], ocr_segs: list[Segment], vocal_clean: np.ndarray, sr: int
+) -> list[Segment]:
+    """Phụ đề đã khớp lời nói thì nó là kịch bản: giữ đủ từng dòng, giọng nói chỉ để chỉnh mốc giờ và bù câu không có phụ đề."""
+    out: list[Segment] = []
+    for i, o in enumerate(ocr_segs):
+        prev_end = ocr_segs[i - 1].end if i else 0.0
+        next_start = ocr_segs[i + 1].start if i + 1 < len(ocr_segs) else o.end + 0.3
+        starts = [a.start for a in audio_segs if abs(a.start - o.start) <= 0.3]
+        ends = [a.end for a in audio_segs if abs(a.end - o.end) <= 0.3]
+        start = min(starts, key=lambda t: abs(t - o.start), default=o.start)
+        end = min(ends, key=lambda t: abs(t - o.end), default=o.end)
+        # Hai dòng liền nhau trong một hơi nói: cắt ở chỗ lặng nhất quanh lúc đổi chữ
+        if not starts and i and o.start - prev_end <= 0.1 and len(vocal_clean):
+            start = _find_local_silence_split(vocal_clean, sr, o.start, o.start - 0.2, o.start + 0.2)
+        if not ends and next_start - o.end <= 0.1 and len(vocal_clean):
+            end = _find_local_silence_split(vocal_clean, sr, next_start, next_start - 0.2, next_start + 0.2)
+        line = o.model_copy()
+        line.start, line.end = round(start, 3), round(max(start + 0.25, end), 3)
+        out.append(line)
+
+    for a in audio_segs:
+        covered = sum(max(0.0, min(a.end, o.end) - max(a.start, o.start)) for o in ocr_segs)
+        if covered >= 0.4 * (a.end - a.start):
+            continue
+        text = _bare(a.source_text)
+        near = "".join(_bare(o.source_text) for o in ocr_segs if o.start < a.end + 1.5 and o.end > a.start - 1.5)
+        if text and _shared_chars(text, near) < 0.7 * len(text):
+            out.append(a.model_copy())
+    return out
+
+
 def align_audio_with_ocr_segments(
     audio_segs: list[Segment],
     ocr_segs: list[Segment],
@@ -1366,6 +1512,12 @@ def align_audio_with_ocr_segments(
     used_ocr_ids: set[str] = set()
     fused: list[Segment] = []
     ocr_matched_count = 0
+
+    if _captions_match_speech(audio_segs, ocr_segs):
+        fused = _captions_first(audio_segs, ocr_segs, vocal_clean, sr)
+        used_ocr_ids = {o.id for o in ocr_segs}
+        ocr_matched_count = len(ocr_segs)
+        audio_segs = []
 
     for a_seg in audio_segs:
         a_dur = max(0.18, a_seg.end - a_seg.start)

@@ -104,11 +104,36 @@ public class NativeStudioPlugin extends Plugin {
             .followSslRedirects(false)
             .build();
 
-    private final OkHttpClient geminiBatchHttpClient = httpClient.newBuilder()
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(150, TimeUnit.SECONDS)
-            .writeTimeout(150, TimeUnit.SECONDS)
-            .build();
+    private static final MediaType JSON_UTF8_MEDIA_TYPE = MediaType.parse("application/json; charset=utf-8");
+
+    private static final class DirectByteArrayOutputStream extends ByteArrayOutputStream {
+        DirectByteArrayOutputStream(int size) {
+            super(size);
+        }
+
+        byte[] rawBuffer() {
+            return this.buf;
+        }
+
+        int rawCount() {
+            return this.count;
+        }
+    }
+
+    private static OkHttpClient buildGeminiBatchClient(OkHttpClient base) {
+        okhttp3.Dispatcher dispatcher = new okhttp3.Dispatcher();
+        dispatcher.setMaxRequests(24);
+        dispatcher.setMaxRequestsPerHost(10);
+        return base.newBuilder()
+                .dispatcher(dispatcher)
+                .connectionPool(new okhttp3.ConnectionPool(8, 2, TimeUnit.MINUTES))
+                .connectTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(150, TimeUnit.SECONDS)
+                .writeTimeout(150, TimeUnit.SECONDS)
+                .build();
+    }
+
+    private final OkHttpClient geminiBatchHttpClient = buildGeminiBatchClient(httpClient);
 
     private File resolveSafeFile(String relPath, boolean createParents) throws Exception {
         if (relPath == null || relPath.trim().isEmpty()) {
@@ -156,6 +181,61 @@ public class NativeStudioPlugin extends Plugin {
         notifyListeners("transcribeProgress", ev);
     }
 
+    private void emitVideoCompatProgress(int progress, String step) {
+        JSObject ev = new JSObject();
+        ev.put("progress", progress);
+        ev.put("step", step);
+        notifyListeners("videoCompatProgress", ev);
+    }
+
+    @PluginMethod
+    public void ensurePlayableVideoNative(PluginCall call) {
+        runSafe(call, () -> {
+            try {
+                String srcRelPath = call.getString("srcRelPath", "");
+                String dstRelPath = call.getString("dstRelPath", "");
+                boolean force = Boolean.TRUE.equals(call.getBoolean("force", false));
+
+                File srcFile = resolveSafeFile(srcRelPath, false);
+                if (!srcFile.exists()) {
+                    call.reject("Không tìm thấy video nguồn: " + srcRelPath);
+                    return;
+                }
+                if (dstRelPath == null || dstRelPath.trim().isEmpty()) {
+                    dstRelPath = srcRelPath.replaceAll("[^/]+$", "playable_h264.mp4");
+                }
+                File dstFile = resolveSafeFile(dstRelPath, true);
+
+                NativeVideoCompatConverter.CompatResult res =
+                        NativeVideoCompatConverter.ensurePlayableH264(
+                                srcFile,
+                                dstFile,
+                                force,
+                                (pct, msg) -> emitVideoCompatProgress(pct, msg)
+                        );
+
+                JSObject ret = new JSObject();
+                ret.put("path", res.playableFile.getAbsolutePath());
+                ret.put("transcoded", res.transcoded);
+                ret.put("originalMime", res.originalMime);
+                ret.put("isDistinctFile", !res.playableFile.getAbsolutePath().equals(srcFile.getAbsolutePath()));
+                call.resolve(ret);
+            } catch (Exception e) {
+                call.reject("ensurePlayableVideoNative failed: " + e.getMessage(), e);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void getMediaServerInfo(PluginCall call) {
+        LocalMediaServer srv = LocalMediaServer.getInstance(getContext());
+        JSObject ret = new JSObject();
+        ret.put("url", srv.getBaseUrl());
+        ret.put("port", srv.getPort());
+        ret.put("token", srv.getToken());
+        call.resolve(ret);
+    }
+
     @PluginMethod
     public void analyzeAudioNative(PluginCall call) {
         runSafe(call, () -> {
@@ -176,28 +256,38 @@ public class NativeStudioPlugin extends Plugin {
                     emitTranscribeProgress(4 + (pct * 10) / 100, msg);
                 });
 
-                emitTranscribeProgress(15, "Đang lọc dải giọng 180Hz–3800Hz & dò mốc 5ms đa nhân...");
-                short[] pcmShorts = NativeAudioAnalyzer.loadPcmShorts(pcmFile);
-                List<double[]> islands = NativeAudioAnalyzer.detectVocalIslandsNative(pcmShorts);
-
-                emitTranscribeProgress(20, "Đang đo tần số F0 Nam/Nữ & nén luồng ADTS AAC 16kHz đa nhân...");
-                JSArray analyzed = NativeAudioAnalyzer.computeGenderBatchParallel(pcmShorts, islands, thresholdHz);
-
-                // Pre-encode continuous 16kHz 32kbps ADTS AAC cache once (~1s for 1 hour) for O(1) slice batching
+                // Chạy nén ADTS AAC 16kHz đa luồng song song ở nền (ghi nguyên tử qua .building)
+                // và trả ngay danh sách cụm thoại ở mốc 20% để JS khởi chạy các lô mạng đầu tiên lập tức!
                 String adtsRelPath = pcmRelPath.replaceAll("\\.pcm$", ".aac");
                 if (adtsRelPath.equals(pcmRelPath)) adtsRelPath = pcmRelPath + ".aac";
-                try {
-                    File adtsFile = resolveSafeFile(adtsRelPath, true);
-                    NativeAudioAnalyzer.ensureEncodedAdts16k(pcmFile, adtsFile);
-                } catch (Exception ignored) {
-                    // Automatic WAV fallback will handle any device without AAC encoder
+                final File adtsFile = resolveSafeFile(adtsRelPath, true);
+                if (!NativeAudioAnalyzer.isAdtsCacheReady(pcmFile, adtsFile)) {
+                    executor.submit(() -> {
+                        try {
+                            NativeAudioAnalyzer.ensureEncodedAdts16k(pcmFile, adtsFile, null);
+                        } catch (Exception ignored) {
+                            // Automatic WAV fallback will handle any device without AAC encoder
+                        }
+                    });
                 }
+
+                emitTranscribeProgress(15, "Đang lọc dải giọng 180Hz–3800Hz & dò mốc 5ms đa nhân...");
+                short[] pcmShorts = NativeAudioAnalyzer.loadPcmShorts(pcmFile);
+                int totalSamples = pcmShorts.length;
+                List<double[]> islands = NativeAudioAnalyzer.detectVocalIslandsNative(pcmShorts);
+
+                emitTranscribeProgress(18, "Đang đo tần số F0 Nam/Nữ (" + islands.size() + " cụm)...");
+                JSArray analyzed = NativeAudioAnalyzer.computeGenderBatchParallel(pcmShorts, islands, thresholdHz);
+                // Free ~115MB PCM heap immediately
+                pcmShorts = null;
+
+                emitTranscribeProgress(20, "Đã dò xong " + islands.size() + " cụm thoại, bắt đầu nghe AI Turbo...");
 
                 JSObject ret = new JSObject();
                 ret.put("pcmPath", pcmFile.getAbsolutePath());
                 ret.put("adtsRelPath", adtsRelPath);
                 ret.put("islands", analyzed);
-                ret.put("totalSamples", pcmShorts.length);
+                ret.put("totalSamples", totalSamples);
                 call.resolve(ret);
             } catch (Exception e) {
                 call.reject("analyzeAudioNative failed: " + e.getMessage(), e);
@@ -270,8 +360,16 @@ public class NativeStudioPlugin extends Plugin {
                 NativeAudioAnalyzer.EncodedClipBatch batch =
                         NativeAudioAnalyzer.readEncodedSlicesForGemini(pcmFile, adtsFile, slices);
 
-                // Build Gemini JSON payload directly in native memory (ZERO Base64 crossing WebView JS bridge!)
-                ByteArrayOutputStream jsonOut = new ByteArrayOutputStream(Math.max(4096, slices.size() * 12288));
+                // Pre-size exact JSON payload capacity & send zero-copy directly from backing buffer!
+                int totalRawClipBytes = 0;
+                for (int i = 0; i < batch.clips.size(); i++) {
+                    totalRawClipBytes += batch.clips.get(i).length;
+                }
+                int estJsonCap = Math.max(
+                        4096,
+                        512 + promptText.length() * 3 + ((totalRawClipBytes + 2) / 3) * 4 + batch.clips.size() * 112
+                );
+                DirectByteArrayOutputStream jsonOut = new DirectByteArrayOutputStream(estJsonCap);
                 jsonOut.write("{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":".getBytes(StandardCharsets.UTF_8));
                 jsonOut.write(JSONObject.quote(promptText).getBytes(StandardCharsets.UTF_8));
                 jsonOut.write((byte) '}');
@@ -292,14 +390,19 @@ public class NativeStudioPlugin extends Plugin {
                     jsonOut.write(b64Bytes);
                     jsonOut.write(mimeSuffix);
                 }
-                jsonOut.write("]}]}".getBytes(StandardCharsets.UTF_8));
+                boolean supportsStrictJsonMime = modelId != null
+                        && modelId.toLowerCase(java.util.Locale.US).contains("flash");
+                String genCfgTail = supportsStrictJsonMime
+                        ? "]}],\"generationConfig\":{\"temperature\":0,\"responseMimeType\":\"application/json\"}}"
+                        : "]}],\"generationConfig\":{\"temperature\":0}}";
+                jsonOut.write(genCfgTail.getBytes(StandardCharsets.UTF_8));
 
                 String url = "https://generativelanguage.googleapis.com/v1beta/models/"
                         + Uri.encode(modelId) + ":generateContent?key=" + Uri.encode(apiKey);
 
                 Request req = new Request.Builder()
                         .url(url)
-                        .post(RequestBody.create(jsonOut.toByteArray(), MediaType.parse("application/json; charset=utf-8")))
+                        .post(RequestBody.create(jsonOut.rawBuffer(), JSON_UTF8_MEDIA_TYPE, 0, jsonOut.rawCount()))
                         .build();
 
                 try (Response resp = geminiBatchHttpClient.newCall(req).execute()) {
@@ -960,6 +1063,34 @@ public class NativeStudioPlugin extends Plugin {
                 }
                 File dstFile = resolveSafeFile(dstRelPath, true);
 
+                // Tái sử dụng ngay cache audio_16k.pcm nếu đã giải mã (tiết kiệm cả phút giải mã lại video 1 tiếng!)
+                if (targetSr == 16000 && srcFile.getParentFile() != null) {
+                    File cachedPcm = new File(srcFile.getParentFile(), "audio_16k.pcm");
+                    if (cachedPcm.exists() && cachedPcm.length() > 32000L
+                            && cachedPcm.lastModified() >= srcFile.lastModified()) {
+                        long pcmBytes = (cachedPcm.length() / 2L) * 2L;
+                        try (RandomAccessFile raf = new RandomAccessFile(dstFile, "rw");
+                             FileInputStream fis = new FileInputStream(cachedPcm);
+                             FileChannel inCh = fis.getChannel()) {
+                            raf.setLength(0);
+                            writeWavHeader(raf, pcmBytes, 16000);
+                            FileChannel outCh = raf.getChannel();
+                            long pos = 0L;
+                            while (pos < pcmBytes) {
+                                long n = outCh.transferFrom(inCh, 44L + pos, Math.min(8L * 1024L * 1024L, pcmBytes - pos));
+                                if (n <= 0) break;
+                                pos += n;
+                            }
+                            JSObject ret = new JSObject();
+                            ret.put("path", dstFile.getAbsolutePath());
+                            ret.put("samples", pcmBytes / 2L);
+                            ret.put("hasAudio", true);
+                            call.resolve(ret);
+                            return;
+                        }
+                    }
+                }
+
                 extractor.setDataSource(srcFile.getAbsolutePath());
                 int audioTrack = -1;
                 MediaFormat format = null;
@@ -997,11 +1128,17 @@ public class NativeStudioPlugin extends Plugin {
                     int srcCh = format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
                             ? Math.max(1, format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)) : 2;
 
+                    try {
+                        format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
+                        format.setInteger(MediaFormat.KEY_PRIORITY, 1);
+                    } catch (Exception ignored) {}
+
                     codec = MediaCodec.createDecoderByType(mime);
                     codec.configure(format, null, null, 0);
                     codec.start();
 
                     MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                    short[] monoBuf = new short[4096];
                     boolean inputDone = false;
                     boolean outputDone = false;
                     long totalPcmBytes = 0;
@@ -1010,91 +1147,97 @@ public class NativeStudioPlugin extends Plugin {
                     double srcPos = 0.0;
                     short prevSample = 0;
                     boolean hasPrev = false;
-                    byte[] writeBuf = new byte[32768];
+                    byte[] writeBuf = new byte[65536];
                     int writePos = 0;
 
                     while (!outputDone) {
-                        if (!inputDone) {
-                            int inIdx = codec.dequeueInputBuffer(10000);
-                            if (inIdx >= 0) {
-                                ByteBuffer inBuf = codec.getInputBuffer(inIdx);
-                                if (inBuf != null) {
-                                    int sampleSize = extractor.readSampleData(inBuf, 0);
-                                    if (sampleSize < 0) {
-                                        codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
-                                        inputDone = true;
-                                    } else {
-                                        long pts = extractor.getSampleTime();
-                                        codec.queueInputBuffer(inIdx, 0, sampleSize, Math.max(0L, pts), 0);
-                                        extractor.advance();
-                                    }
+                        while (!inputDone) {
+                            int inIdx = codec.dequeueInputBuffer(0);
+                            if (inIdx < 0) break;
+                            ByteBuffer inBuf = codec.getInputBuffer(inIdx);
+                            if (inBuf != null) {
+                                int sampleSize = extractor.readSampleData(inBuf, 0);
+                                if (sampleSize < 0) {
+                                    codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                                    inputDone = true;
+                                } else {
+                                    long pts = extractor.getSampleTime();
+                                    codec.queueInputBuffer(inIdx, 0, sampleSize, Math.max(0L, pts), 0);
+                                    extractor.advance();
                                 }
                             }
                         }
 
-                        int outIdx = codec.dequeueOutputBuffer(info, 10000);
-                        if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                            MediaFormat outFmt = codec.getOutputFormat();
-                            if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                                srcSr = Math.max(8000, outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE));
-                                step = (double) srcSr / (double) targetSr;
-                            }
-                            if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                                srcCh = Math.max(1, outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT));
-                            }
-                        } else if (outIdx >= 0) {
-                            ByteBuffer outBuf = codec.getOutputBuffer(outIdx);
-                            if (outBuf != null && info.size > 0) {
-                                outBuf.position(info.offset);
-                                outBuf.limit(info.offset + info.size);
-                                ShortBuffer sb = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
-                                int totalShorts = sb.remaining();
-                                int frames = totalShorts / srcCh;
-
-                                if (frames > 0) {
-                                    short[] mono = new short[frames];
-                                    if (srcCh == 1) {
-                                        sb.get(mono, 0, frames);
-                                    } else {
-                                        for (int f = 0; f < frames; f++) {
-                                            int sum = 0;
-                                            for (int c = 0; c < srcCh; c++) {
-                                                sum += sb.get();
-                                            }
-                                            mono[f] = (short) (sum / srcCh);
-                                        }
-                                    }
-
-                                    if (!hasPrev) {
-                                        prevSample = mono[0];
-                                        hasPrev = true;
-                                    }
-
-                                    while (srcPos < frames) {
-                                        int idx0 = (int) Math.floor(srcPos);
-                                        double frac = srcPos - idx0;
-                                        short s0 = idx0 < 0 ? prevSample : mono[idx0];
-                                        short s1 = (idx0 + 1 < frames) ? mono[idx0 + 1] : mono[frames - 1];
-                                        int interp = (int) Math.round(s0 + (s1 - s0) * frac);
-                                        if (interp > 32767) interp = 32767;
-                                        else if (interp < -32768) interp = -32768;
-
-                                        writeBuf[writePos++] = (byte) (interp & 0xFF);
-                                        writeBuf[writePos++] = (byte) ((interp >> 8) & 0xFF);
-                                        if (writePos >= writeBuf.length - 2) {
-                                            raf.write(writeBuf, 0, writePos);
-                                            totalPcmBytes += writePos;
-                                            writePos = 0;
-                                        }
-                                        srcPos += step;
-                                    }
-                                    srcPos -= frames;
-                                    prevSample = mono[frames - 1];
+                        long waitUs = 1500;
+                        while (!outputDone) {
+                            int outIdx = codec.dequeueOutputBuffer(info, waitUs);
+                            if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) break;
+                            waitUs = 0;
+                            if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                                MediaFormat outFmt = codec.getOutputFormat();
+                                if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                    srcSr = Math.max(8000, outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE));
+                                    step = (double) srcSr / (double) targetSr;
                                 }
+                                if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                    srcCh = Math.max(1, outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT));
+                                }
+                                continue;
                             }
-                            codec.releaseOutputBuffer(outIdx, false);
-                            if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                                outputDone = true;
+                            if (outIdx >= 0) {
+                                ByteBuffer outBuf = codec.getOutputBuffer(outIdx);
+                                if (outBuf != null && info.size > 0) {
+                                    outBuf.position(info.offset);
+                                    outBuf.limit(info.offset + info.size);
+                                    ShortBuffer sb = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
+                                    int totalShorts = sb.remaining();
+                                    int frames = totalShorts / srcCh;
+
+                                    if (frames > 0) {
+                                        if (monoBuf.length < frames) monoBuf = new short[frames];
+                                        if (srcCh == 1) {
+                                            sb.get(monoBuf, 0, frames);
+                                        } else {
+                                            for (int f = 0; f < frames; f++) {
+                                                int sum = 0;
+                                                for (int c = 0; c < srcCh; c++) {
+                                                    sum += sb.get();
+                                                }
+                                                monoBuf[f] = (short) (sum / srcCh);
+                                            }
+                                        }
+
+                                        if (!hasPrev) {
+                                            prevSample = monoBuf[0];
+                                            hasPrev = true;
+                                        }
+
+                                        while (srcPos < frames) {
+                                            int idx0 = (int) Math.floor(srcPos);
+                                            double frac = srcPos - idx0;
+                                            short s0 = idx0 < 0 ? prevSample : monoBuf[idx0];
+                                            short s1 = (idx0 + 1 < frames) ? monoBuf[idx0 + 1] : monoBuf[frames - 1];
+                                            int interp = (int) Math.round(s0 + (s1 - s0) * frac);
+                                            if (interp > 32767) interp = 32767;
+                                            else if (interp < -32768) interp = -32768;
+
+                                            writeBuf[writePos++] = (byte) (interp & 0xFF);
+                                            writeBuf[writePos++] = (byte) ((interp >> 8) & 0xFF);
+                                            if (writePos >= writeBuf.length - 2) {
+                                                raf.write(writeBuf, 0, writePos);
+                                                totalPcmBytes += writePos;
+                                                writePos = 0;
+                                            }
+                                            srcPos += step;
+                                        }
+                                        srcPos -= frames;
+                                        prevSample = monoBuf[frames - 1];
+                                    }
+                                }
+                                codec.releaseOutputBuffer(outIdx, false);
+                                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                    outputDone = true;
+                                }
                             }
                         }
                     }

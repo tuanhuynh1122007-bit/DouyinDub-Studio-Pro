@@ -10,6 +10,15 @@
     color: rgb(var(--slate-100));
     overscroll-behavior-y: none;
     -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    touch-action: manipulation;
   }
 
   ::-webkit-scrollbar {
@@ -90,10 +99,16 @@ select:focus-visible {
 
 /* Free mobile GPU compositing bandwidth by turning off heavy multi-layer backdrop blurs on phones (portrait & landscape!) */
 @media (max-width: 1023px), (max-height: 560px) {
+  .studio-glass,
+  .backdrop-blur,
+  .backdrop-blur-sm,
+  .backdrop-blur-md,
+  .backdrop-blur-xl {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
   .studio-glass {
     background: rgb(var(--bar));
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
   }
 }
 

@@ -122,6 +122,7 @@ function SubtitleEditor({
   const [regenId, setRegenId] = useState('')
   const [transId, setTransId] = useState('')
   const [popoverSegId, setPopoverSegId] = useState('')
+  const [mobilePage, setMobilePage] = useState(0)
   const segAudioRef = useRef(null)
   const srtInputRef = useRef(null)
 
@@ -132,6 +133,15 @@ function SubtitleEditor({
     if (!onlyOverflow) return segments
     return segments.filter((s) => s.overflow)
   }, [segments, onlyOverflow])
+
+  const MOBILE_PAGE_SIZE = 60
+  const totalMobilePages = Math.max(1, Math.ceil(filteredSegments.length / MOBILE_PAGE_SIZE))
+  const safeMobilePage = Math.min(mobilePage, totalMobilePages - 1)
+  const mobilePageSegments = useMemo(() => {
+    if (!mobileFullWidth || filteredSegments.length <= MOBILE_PAGE_SIZE) return filteredSegments
+    const start = safeMobilePage * MOBILE_PAGE_SIZE
+    return filteredSegments.slice(start, start + MOBILE_PAGE_SIZE)
+  }, [filteredSegments, mobileFullWidth, safeMobilePage])
 
   const origIndexMap = useMemo(
     () => new Map(segments.map((s, idx) => [s.id, idx])),
@@ -603,7 +613,7 @@ function SubtitleEditor({
         ) : mobileFullWidth ? (
             /* Mobile Responsive Card View — rendered exclusively on mobile (cuts DOM nodes >55%) */
             <div className="space-y-3 p-3">
-              {filteredSegments.map((seg) => {
+              {mobilePageSegments.map((seg) => {
                 const origIdx = origIndexMap.get(seg.id) ?? 0
                 const isActive = seg.id === activeSegmentId
                 const slot = Math.max(0.1, seg.end - seg.start)
@@ -828,6 +838,29 @@ function SubtitleEditor({
                   </div>
                 )
               })}
+              {totalMobilePages > 1 && (
+                <div className="flex items-center justify-between gap-2 rounded-2xl border border-white/10 bg-slate-900/90 px-3 py-2 text-xs">
+                  <button
+                    type="button"
+                    disabled={safeMobilePage <= 0}
+                    onClick={() => setMobilePage((p) => Math.max(0, p - 1))}
+                    className="h-9 rounded-xl border border-white/10 bg-slate-800 px-3 font-bold text-slate-200 disabled:opacity-35"
+                  >
+                    Trước
+                  </button>
+                  <span className="font-mono font-bold text-slate-300">
+                    Trang {safeMobilePage + 1}/{totalMobilePages} ({filteredSegments.length} câu)
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safeMobilePage >= totalMobilePages - 1}
+                    onClick={() => setMobilePage((p) => Math.min(totalMobilePages - 1, p + 1))}
+                    className="h-9 rounded-xl border border-white/10 bg-slate-800 px-3 font-bold text-slate-200 disabled:opacity-35"
+                  >
+                    Sau
+                  </button>
+                </div>
+              )}
             </div>
         ) : (
             /* Desktop & Tablet Table View — rendered exclusively on desktop */

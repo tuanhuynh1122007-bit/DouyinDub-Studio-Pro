@@ -33,7 +33,7 @@ GenderType = Literal["male", "female"]
 DetectedGenderType = Literal["male", "female", "unknown"]
 BlurMode = Literal["boxblur", "frosted_dark", "solid"]
 DubMode = Literal["single", "multi_speaker"]
-TranslationStyle = Literal["auto_smooth", "xuanhuan", "modern_natural", "dramatic", "action_gritty", "custom"]
+TranslationStyle = Literal["auto_smooth", "xuanhuan", "modern_natural", "friends", "dramatic", "action_gritty", "custom"]
 
 
 class TranslationConfig(BaseModel):

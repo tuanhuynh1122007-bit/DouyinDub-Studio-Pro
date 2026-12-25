@@ -62,6 +62,18 @@ export const TRANSLATION_STYLE_PRESETS = [
     person_noun: 'người',
   },
   {
+    id: 'friends',
+    shortLabel: 'Bạn bè (Tôi · Cậu · Anh ta)',
+    pillLabel: 'Tôi · Cậu · Anh ta',
+    first_person: 'tôi',
+    first_plural: 'chúng ta',
+    second_person: 'cậu',
+    second_plural: 'các cậu',
+    third_male: 'anh ta',
+    third_female: 'cô ấy',
+    person_noun: 'người',
+  },
+  {
     id: 'action_gritty',
     shortLabel: 'Giang hồ (Tao · Mày · Hắn · Tên)',
     pillLabel: 'Tao · Mày · Hắn · Tên',

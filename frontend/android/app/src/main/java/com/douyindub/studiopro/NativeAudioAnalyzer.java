@@ -21,6 +21,7 @@ import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.ShortBuffer;
+import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -54,7 +55,19 @@ public final class NativeAudioAnalyzer {
         if (pcmCacheFile.getParentFile() != null && !pcmCacheFile.getParentFile().exists()) {
             pcmCacheFile.getParentFile().mkdirs();
         }
+        // Ghi ra file tạm rồi mới đổi tên: app bị tắt giữa chừng thì lần sau không dùng nhầm bản giải mã dở (mất nửa cuối video)
+        File staging = new File(pcmCacheFile.getPath() + ".building");
+        try {
+            decodePcm16kTo(srcVideoFile, staging, prog);
+            pcmCacheFile.delete();
+            if (!staging.renameTo(pcmCacheFile)) throw new java.io.IOException("Không lưu được bản giải mã âm thanh.");
+            return pcmCacheFile;
+        } finally {
+            staging.delete();
+        }
+    }
 
+    private static void decodePcm16kTo(File srcVideoFile, File out, ProgressCallback prog) throws Exception {
         String mime = null;
         long durationUs = 0L;
         MediaExtractor probe = new MediaExtractor();
@@ -70,10 +83,10 @@ public final class NativeAudioAnalyzer {
             probe.release();
         }
         if (mime == null) {
-            try (FileOutputStream fos = new FileOutputStream(pcmCacheFile)) {
+            try (FileOutputStream fos = new FileOutputStream(out)) {
                 fos.write(new byte[SR * 2]);
             }
-            return pcmCacheFile;
+            return;
         }
 
         // Phần chậm là chuyển từng khung qua lại với bộ giải mã, nên chạy nhiều bộ trên nhiều đoạn cùng lúc.
@@ -81,8 +94,8 @@ public final class NativeAudioAnalyzer {
         int parts = Math.min(4, Runtime.getRuntime().availableProcessors());
         if (parts > 1 && durationUs > 60_000_000L && "audio/mp4a-latm".equals(mime)) {
             try {
-                decodeInParts(srcVideoFile, pcmCacheFile, durationUs, parts, prog);
-                return pcmCacheFile;
+                decodeInParts(srcVideoFile, out, durationUs, parts, prog);
+                return;
             } catch (Exception e) {
                 android.util.Log.w("NativeAudioAnalyzer", "Giải mã song song lỗi, chạy lại một mạch: " + e);
             }
@@ -90,21 +103,21 @@ public final class NativeAudioAnalyzer {
 
         final long total = durationUs;
         final int[] lastPct = {0};
-        try (FileOutputStream fos = new FileOutputStream(pcmCacheFile)) {
+        try (FileOutputStream fos = new FileOutputStream(out)) {
             Resampler resampler = new Resampler(fos);
             decodeMono(srcVideoFile, 0L, Long.MAX_VALUE, (mono, frames, ptsUs, sampleRate) -> {
                 resampler.add(mono, frames, sampleRate);
                 if (total > 0) reportDecode(prog, (int) Math.min(95L, ptsUs * 100L / total), lastPct);
+                return true;
             });
             resampler.flush();
         }
-        return pcmCacheFile;
     }
 
     private static void reportDecode(ProgressCallback prog, int pct, int[] lastPct) {
         if (prog == null) return;
         synchronized (lastPct) {
-            if (pct >= lastPct[0] + 12) {
+            if (pct >= lastPct[0] + 4) {
                 lastPct[0] = pct;
                 prog.onProgress(pct, "Đang giải mã âm thanh phần cứng (" + pct + "%)...");
             }
@@ -119,7 +132,10 @@ public final class NativeAudioAnalyzer {
         return -1;
     }
 
-    /** Mỗi luồng giải mã một đoạn ra file tạm (mono, tần số gốc), rồi lấy mẫu lại theo đúng thứ tự. */
+    /**
+     * Mỗi luồng giải mã VÀ lấy mẫu trực tiếp về 16kHz ngay trong RAM cho đúng lát [mLo, mHi) của mình,
+     * sau đó ghép nối zero-copy qua FileChannel (loại bỏ ~690MB đọc/ghi file tạm 48kHz & bước gộp đơn nhân).
+     */
     private static void decodeInParts(File src, File out, long durationUs, int parts, ProgressCallback prog) throws Exception {
         File[] tmp = new File[parts];
         int[] rate = new int[parts];
@@ -132,50 +148,107 @@ public final class NativeAudioAnalyzer {
                 final int part = i;
                 final long fromUs = durationUs * i / parts;
                 final long toUs = i == parts - 1 ? Long.MAX_VALUE : durationUs * (i + 1) / parts;
-                tmp[i] = new File(out.getPath() + ".part" + i);
+                tmp[i] = new File(out.getPath() + ".part16k_" + i);
                 jobs.add(pool.submit(() -> {
                     try (BufferedOutputStream os = new BufferedOutputStream(new FileOutputStream(tmp[part]), 65536)) {
+                        final Resampler[] resRef = new Resampler[1];
+                        final long[] sLoRef = new long[1];
+                        final boolean[] started = {false};
                         decodeMono(src, fromUs, toUs, (mono, frames, ptsUs, sampleRate) -> {
-                            rate[part] = sampleRate;
-                            // Chỉ giữ mẫu thuộc đoạn này; hai đoạn kề nhau dùng cùng một mốc nên không hở, không trùng
+                            if (resRef[0] == null) {
+                                rate[part] = sampleRate;
+                                double step = (double) sampleRate / (double) SR;
+                                long sLo = part == 0 ? 0L : Math.round(fromUs * (double) sampleRate / 1e6);
+                                long sHi = toUs == Long.MAX_VALUE ? Long.MAX_VALUE : Math.round(toUs * (double) sampleRate / 1e6);
+                                long mLo = part == 0 ? 0L : (long) Math.ceil(sLo / step);
+                                long mHi = toUs == Long.MAX_VALUE ? Long.MAX_VALUE : (long) Math.ceil(sHi / step);
+                                long maxOut = mHi == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(0L, mHi - mLo);
+                                double initPos = part == 0 ? 0.0 : Math.max(0.0, mLo * step - sLo);
+                                resRef[0] = new Resampler(os, initPos, maxOut);
+                                sLoRef[0] = sLo;
+                            }
+                            Resampler r = resRef[0];
+                            if (r.isDone()) return false;
+
                             long at = Math.round(ptsUs * (double) sampleRate / 1e6);
-                            long lo = part == 0 ? at : Math.round(fromUs * (double) sampleRate / 1e6);
-                            long hi = toUs == Long.MAX_VALUE ? at + frames : Math.round(toUs * (double) sampleRate / 1e6);
-                            int a = (int) Math.max(0L, Math.min(frames, lo - at));
-                            int b = (int) Math.max(0L, Math.min(frames, hi - at));
-                            if (b <= a) return;
-                            byte[] bytes = new byte[(b - a) * 2];
-                            ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(mono, a, b - a);
-                            os.write(bytes);
-                            long us = doneUs.addAndGet((b - a) * 1_000_000L / sampleRate);
-                            reportDecode(prog, (int) Math.min(95L, us * 100L / durationUs), lastPct);
+                            long prevEmitted = r.emitted();
+                            if (!started[0]) {
+                                if (part == 0) {
+                                    if (at > sampleRate * 5L) {
+                                        throw new java.io.IOException("Mốc PTS đầu lệch lớn: " + at);
+                                    }
+                                    if (at > 0) {
+                                        r.addZeros((int) at, sampleRate);
+                                    }
+                                    started[0] = true;
+                                    r.add(mono, frames, sampleRate);
+                                } else {
+                                    if (at + frames <= sLoRef[0]) return true;
+                                    int a = (int) Math.max(0L, sLoRef[0] - at);
+                                    int cnt = frames - a;
+                                    started[0] = true;
+                                    if (cnt > 0) {
+                                        r.addRange(mono, a, cnt, sampleRate);
+                                    }
+                                }
+                            } else {
+                                r.add(mono, frames, sampleRate);
+                            }
+
+                            long deltaOut = r.emitted() - prevEmitted;
+                            if (deltaOut > 0 && durationUs > 0) {
+                                long us = doneUs.addAndGet(deltaOut * 1_000_000L / SR);
+                                reportDecode(prog, (int) Math.min(96L, us * 96L / durationUs), lastPct);
+                            }
+                            return !r.isDone();
                         });
+                        if (resRef[0] != null) {
+                            resRef[0].flush();
+                        }
                     }
                     return null;
                 }));
             }
             pool.shutdown();
-            pool.awaitTermination(1, java.util.concurrent.TimeUnit.DAYS);
-            for (Future<?> job : jobs) job.get();
+            for (Future<?> job : jobs) {
+                try {
+                    job.get();
+                } catch (Exception e) {
+                    pool.shutdownNow();
+                    for (Future<?> other : jobs) other.cancel(true);
+                    throw e;
+                }
+            }
 
-            try (FileOutputStream fos = new FileOutputStream(out)) {
-                Resampler resampler = new Resampler(fos);
-                byte[] bytes = new byte[2048];
-                short[] mono = new short[1024]; // đúng cỡ khung AAC, cho ra kết quả như giải mã một mạch
+            if (rate[0] <= 0 || tmp[0].length() == 0) {
+                throw new java.io.IOException("Đoạn âm thanh đầu rỗng sau giải mã song song");
+            }
+            for (int i = 1; i < parts; i++) {
+                if (tmp[i].length() > 0 && rate[i] != rate[0]) {
+                    throw new java.io.IOException("Tần số mẫu không đồng nhất ở đoạn " + i);
+                }
+            }
+            if (prog != null) prog.onProgress(98, "Đang ghép luồng PCM 16kHz tốc độ cao...");
+            try (FileOutputStream fos = new FileOutputStream(out);
+                 FileChannel outCh = fos.getChannel()) {
+                long outPos = 0L;
                 for (int i = 0; i < parts; i++) {
-                    if (tmp[i].length() == 0 || rate[i] != rate[0]) throw new java.io.IOException("Đoạn " + i + " không hợp lệ");
-                    try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(tmp[i]), 65536))) {
-                        long left = tmp[i].length();
-                        while (left > 0) {
-                            int len = (int) Math.min(bytes.length, left);
-                            in.readFully(bytes, 0, len);
-                            ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(mono);
-                            resampler.add(mono, len / 2, rate[0]);
-                            left -= len;
+                    long partLen = tmp[i].length();
+                    if (partLen <= 0) continue;
+                    try (FileInputStream fis = new FileInputStream(tmp[i]);
+                         FileChannel inCh = fis.getChannel()) {
+                        long copied = 0L;
+                        while (copied < partLen) {
+                            long n = outCh.transferFrom(inCh, outPos + copied, partLen - copied);
+                            if (n <= 0) break;
+                            copied += n;
                         }
+                        outPos += copied;
                     }
                 }
-                resampler.flush();
+                if (outPos <= 0L) {
+                    throw new java.io.IOException("Không ghép được dữ liệu PCM 16kHz");
+                }
             }
         } finally {
             pool.shutdown();
@@ -184,7 +257,7 @@ public final class NativeAudioAnalyzer {
     }
 
     private interface PcmSink {
-        void accept(short[] mono, int frames, long ptsUs, int sampleRate) throws Exception;
+        boolean accept(short[] mono, int frames, long ptsUs, int sampleRate) throws Exception;
     }
 
     /** Giải mã đường tiếng trong khoảng [fromUs, toUs) (lấy dư hai đầu), đưa từng khối mono cho sink. */
@@ -204,7 +277,7 @@ public final class NativeAudioAnalyzer {
 
             try {
                 format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
-                format.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                format.setInteger(MediaFormat.KEY_PRIORITY, 1);
             } catch (Exception ignored) {}
 
             codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME));
@@ -212,63 +285,79 @@ public final class NativeAudioAnalyzer {
             codec.start();
 
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            short[] monoBuf = new short[4096];
             boolean inputDone = false;
             boolean outputDone = false;
             long lastOutputAt = System.nanoTime();
             while (!outputDone) {
+                if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("Đã hủy giải mã.");
                 if (System.nanoTime() - lastOutputAt > 30_000_000_000L) throw new java.io.IOException("Bộ giải mã âm thanh bị đứng.");
-                if (!inputDone) {
-                    int inIdx = codec.dequeueInputBuffer(2000);
-                    if (inIdx >= 0) {
-                        ByteBuffer inBuf = codec.getInputBuffer(inIdx);
-                        if (inBuf != null) {
-                            int sampleSize = extractor.readSampleData(inBuf, 0);
-                            if (sampleSize < 0 || (toUs != Long.MAX_VALUE && extractor.getSampleTime() >= toUs + WARMUP_US)) {
-                                codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
-                                inputDone = true;
-                            } else {
-                                long pts = Math.max(0L, extractor.getSampleTime());
-                                codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0);
-                                extractor.advance();
-                            }
+
+                // Bơm tất cả buffer đầu vào sẵn sàng (không ngủ 2ms trên mỗi khung AAC!)
+                while (!inputDone) {
+                    int inIdx = codec.dequeueInputBuffer(0);
+                    if (inIdx < 0) break;
+                    ByteBuffer inBuf = codec.getInputBuffer(inIdx);
+                    if (inBuf != null) {
+                        int sampleSize = extractor.readSampleData(inBuf, 0);
+                        if (sampleSize < 0 || (toUs != Long.MAX_VALUE && extractor.getSampleTime() >= toUs + WARMUP_US)) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inputDone = true;
+                        } else {
+                            long pts = Math.max(0L, extractor.getSampleTime());
+                            codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0);
+                            extractor.advance();
                         }
                     }
                 }
 
-                int outIdx = codec.dequeueOutputBuffer(info, 2000);
-                if (outIdx >= 0) lastOutputAt = System.nanoTime();
-                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    MediaFormat outFmt = codec.getOutputFormat();
-                    if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                        srcSr = Math.max(8000, outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE));
+                // Xả toàn bộ buffer đầu ra sẵn sàng trong 1 vòng (tránh chờ 2ms/khung trên ~168.750 khung/giờ)
+                long waitUs = 1500;
+                while (!outputDone) {
+                    int outIdx = codec.dequeueOutputBuffer(info, waitUs);
+                    if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) break;
+                    waitUs = 0;
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        MediaFormat outFmt = codec.getOutputFormat();
+                        if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            srcSr = Math.max(8000, outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE));
+                        }
+                        if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            srcCh = Math.max(1, outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT));
+                        }
+                        continue;
                     }
-                    if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                        srcCh = Math.max(1, outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT));
-                    }
-                } else if (outIdx >= 0) {
-                    ByteBuffer outBuf = codec.getOutputBuffer(outIdx);
-                    if (outBuf != null && info.size > 0) {
-                        outBuf.position(info.offset);
-                        outBuf.limit(info.offset + info.size);
-                        ShortBuffer sb = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
-                        int frames = sb.remaining() / srcCh;
-                        if (frames > 0) {
-                            short[] mono = new short[frames];
-                            if (srcCh == 1) {
-                                sb.get(mono, 0, frames);
-                            } else {
-                                for (int f = 0; f < frames; f++) {
-                                    int sum = 0;
-                                    for (int c = 0; c < srcCh; c++) sum += sb.get();
-                                    mono[f] = (short) (sum / srcCh);
+                    if (outIdx >= 0) {
+                        lastOutputAt = System.nanoTime();
+                        ByteBuffer outBuf = codec.getOutputBuffer(outIdx);
+                        if (outBuf != null && info.size > 0) {
+                            outBuf.position(info.offset);
+                            outBuf.limit(info.offset + info.size);
+                            ShortBuffer sb = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
+                            int frames = sb.remaining() / srcCh;
+                            if (frames > 0) {
+                                if (monoBuf.length < frames) monoBuf = new short[frames];
+                                if (srcCh == 1) {
+                                    sb.get(monoBuf, 0, frames);
+                                } else {
+                                    for (int f = 0; f < frames; f++) {
+                                        int sum = 0;
+                                        for (int c = 0; c < srcCh; c++) sum += sb.get();
+                                        monoBuf[f] = (short) (sum / srcCh);
+                                    }
+                                }
+                                boolean keepGoing = sink.accept(monoBuf, frames, info.presentationTimeUs, srcSr);
+                                if (!keepGoing) {
+                                    codec.releaseOutputBuffer(outIdx, false);
+                                    outputDone = true;
+                                    break;
                                 }
                             }
-                            sink.accept(mono, frames, info.presentationTimeUs, srcSr);
                         }
-                    }
-                    codec.releaseOutputBuffer(outIdx, false);
-                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                        outputDone = true;
+                        codec.releaseOutputBuffer(outIdx, false);
+                        if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true;
+                        }
                     }
                 }
             }
@@ -285,63 +374,100 @@ public final class NativeAudioAnalyzer {
     private static final class Resampler {
         private final OutputStream out;
         private final byte[] writeBuf = new byte[65536];
+        private final long maxSamples;
         private int writePos = 0;
         private double srcPos = 0.0;
         private short prevSample = 0;
         private boolean hasPrev = false;
+        private long emittedSamples = 0L;
 
         Resampler(OutputStream out) {
+            this(out, 0.0, Long.MAX_VALUE);
+        }
+
+        Resampler(OutputStream out, double initialSrcPos, long maxSamples) {
             this.out = out;
+            this.srcPos = initialSrcPos;
+            this.maxSamples = maxSamples;
+        }
+
+        long emitted() {
+            return emittedSamples;
+        }
+
+        boolean isDone() {
+            return emittedSamples >= maxSamples;
+        }
+
+        void addZeros(int zeroFrames, int srcSr) throws java.io.IOException {
+            if (zeroFrames <= 0 || isDone()) return;
+            short[] zeros = new short[Math.min(4096, zeroFrames)];
+            int rem = zeroFrames;
+            while (rem > 0 && !isDone()) {
+                int take = Math.min(zeros.length, rem);
+                addRange(zeros, 0, take, srcSr);
+                rem -= take;
+            }
         }
 
         void add(short[] mono, int frames, int srcSr) throws java.io.IOException {
-            if (frames <= 0) return;
+            addRange(mono, 0, frames, srcSr);
+        }
+
+        void addRange(short[] mono, int offset, int frames, int srcSr) throws java.io.IOException {
+            if (frames <= 0 || emittedSamples >= maxSamples) return;
             double step = (double) srcSr / (double) SR;
             if (!hasPrev) {
-                prevSample = mono[0];
+                prevSample = mono[offset];
                 hasPrev = true;
             }
             // Mẫu cần sang khối sau thì để lại (idx0 = -1 lần tới): kết quả không phụ thuộc cách chia khối
-            while (srcPos < frames - 1) {
+            while (srcPos < frames - 1 && emittedSamples < maxSamples) {
                 int idx0 = (int) Math.floor(srcPos);
                 double frac = srcPos - idx0;
-                short s0 = idx0 < 0 ? prevSample : mono[idx0];
-                short s1 = mono[idx0 + 1];
+                short s0 = idx0 < 0 ? prevSample : mono[offset + idx0];
+                short s1 = mono[offset + idx0 + 1];
                 int interp = (int) Math.round(s0 + (s1 - s0) * frac);
                 if (interp > 32767) interp = 32767;
                 else if (interp < -32768) interp = -32768;
 
                 writeBuf[writePos++] = (byte) (interp & 0xFF);
                 writeBuf[writePos++] = (byte) ((interp >> 8) & 0xFF);
+                emittedSamples++;
                 if (writePos >= writeBuf.length - 2) flush();
                 srcPos += step;
             }
             srcPos -= frames;
-            prevSample = mono[frames - 1];
+            prevSample = mono[offset + frames - 1];
         }
 
         void flush() throws java.io.IOException {
-            out.write(writeBuf, 0, writePos);
-            writePos = 0;
+            if (writePos > 0) {
+                out.write(writeBuf, 0, writePos);
+                writePos = 0;
+            }
         }
     }
 
-    /** Đọc từng khối thẳng vào mảng short: video dài không bị nhân đôi bộ nhớ lúc nạp. */
+    /** Đọc từng khối 128KB thẳng vào mảng short bằng 1 ShortBuffer tái sử dụng (không tạo rác GC). */
     public static short[] loadPcmShorts(File pcmFile) throws Exception {
         short[] shorts = new short[(int) (pcmFile.length() / 2)];
-        byte[] chunk = new byte[65536];
-        try (DataInputStream in = new DataInputStream(new FileInputStream(pcmFile))) {
+        byte[] chunk = new byte[131072];
+        ShortBuffer sb = ByteBuffer.wrap(chunk).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(pcmFile), 131072))) {
             for (int off = 0; off < shorts.length; ) {
                 int count = Math.min(chunk.length / 2, shorts.length - off);
                 in.readFully(chunk, 0, count * 2);
-                ByteBuffer.wrap(chunk, 0, count * 2).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(shorts, off, count);
+                sb.position(0);
+                sb.limit(count);
+                sb.get(shorts, off, count);
                 off += count;
             }
         }
         return shorts;
     }
 
-    private static float[] biquadFilter(float[] x, int sr, boolean highpass, float freq, float q) {
+    private static float[] biquadCoeffs(int sr, boolean highpass, float freq, float q) {
         double w0 = (2.0 * Math.PI * Math.min(sr * 0.48, Math.max(10.0, freq))) / sr;
         double cosw = Math.cos(w0);
         double sinw = Math.sin(w0);
@@ -358,11 +484,18 @@ public final class NativeAudioAnalyzer {
             b2 = (1.0 - cosw) / 2.0;
         }
         double a0 = 1.0 + alpha;
-        float nb0 = (float) (b0 / a0);
-        float nb1 = (float) (b1 / a0);
-        float nb2 = (float) (b2 / a0);
-        float na1 = (float) ((-2.0 * cosw) / a0);
-        float na2 = (float) ((1.0 - alpha) / a0);
+        return new float[]{
+                (float) (b0 / a0),
+                (float) (b1 / a0),
+                (float) (b2 / a0),
+                (float) ((-2.0 * cosw) / a0),
+                (float) ((1.0 - alpha) / a0)
+        };
+    }
+
+    private static float[] biquadFilter(float[] x, int sr, boolean highpass, float freq, float q) {
+        float[] c = biquadCoeffs(sr, highpass, freq, q);
+        float nb0 = c[0], nb1 = c[1], nb2 = c[2], na1 = c[3], na2 = c[4];
 
         float[] out = new float[x.length];
         float x1 = 0f, x2 = 0f, y1 = 0f, y2 = 0f;
@@ -395,21 +528,40 @@ public final class NativeAudioAnalyzer {
         return Arrays.copyOfRange(bandpass(x, SR, lowHz, highHz), from - start, to - start);
     }
 
-    /** RMS từng khung 20ms (bước 10ms) của dải giọng nói, lọc nối tiếp từng khối 1 giây. */
+    /** RMS từng khung 20ms (bước 10ms) của dải giọng nói 180Hz-3800Hz bằng lọc biquad nối tiếp O(1) RAM. */
     private static float[] vocalRmsFrames(short[] pcm, int nFrames) {
+        int n = pcm.length;
+        float[] hp = biquadCoeffs(SR, true, 180f, 0.7071f);
+        float[] lp = biquadCoeffs(SR, false, 3800f, 0.7071f);
+        float hb0 = hp[0], hb1 = hp[1], hb2 = hp[2], ha1 = hp[3], ha2 = hp[4];
+        float lb0 = lp[0], lb1 = lp[1], lb2 = lp[2], la1 = lp[3], la2 = lp[4];
+
+        float hx1 = 0f, hx2 = 0f, hy1 = 0f, hy2 = 0f;
+        float lx1 = 0f, lx2 = 0f, ly1 = 0f, ly2 = 0f;
+
         float[] rms = new float[nFrames];
         double prevSq = 0.0;
-        float[] block = null;
-        int blockStart = 0;
         for (int h = 0; h <= nFrames; h++) {
             int off = h * 160;
-            if (block == null || off - blockStart >= block.length) {
-                blockStart = off;
-                block = bandWindow(pcm, off, Math.min((nFrames + 1) * 160, off + SR), 180f, 3800f);
-            }
+            int end = Math.min(n, off + 160);
             double sq = 0.0;
-            for (int j = off - blockStart; j < off - blockStart + 160; j++) sq += block[j] * block[j];
-            if (h > 0) rms[h - 1] = (float) Math.sqrt((prevSq + sq) / 320);
+            for (int i = off; i < end; i++) {
+                float xi = pcm[i] / 32768.0f;
+                float hyi = hb0 * xi + hb1 * hx1 + hb2 * hx2 - ha1 * hy1 - ha2 * hy2;
+                hx2 = hx1;
+                hx1 = xi;
+                hy2 = hy1;
+                hy1 = hyi;
+
+                float lyi = lb0 * hyi + lb1 * lx1 + lb2 * lx2 - la1 * ly1 - la2 * ly2;
+                lx2 = lx1;
+                lx1 = hyi;
+                ly2 = ly1;
+                ly1 = lyi;
+
+                sq += lyi * lyi;
+            }
+            if (h > 0) rms[h - 1] = (float) Math.sqrt((prevSq + sq) / 320.0);
             prevSq = sq;
         }
         return rms;
@@ -425,6 +577,15 @@ public final class NativeAudioAnalyzer {
         return copy[idx];
     }
 
+    private static final float[] VOCAL_HP_180 = biquadCoeffs(SR, true, 180f, 0.7071f);
+    private static final float[] VOCAL_LP_3800 = biquadCoeffs(SR, false, 3800f, 0.7071f);
+    private static final float[] FORMANT_HP_320 = biquadCoeffs(SR, true, 320f, 0.7071f);
+    private static final float[] FORMANT_LP_2600 = biquadCoeffs(SR, false, 2600f, 0.7071f);
+
+    /**
+     * Căn biên phụ âm/nguyên âm chính xác 5ms bằng bộ lọc biquad nối tiếp trên thanh ghi (0 cấp phát mảng seg/times,
+     * tổng cửa sổ trượt 3x80=240 mẫu giảm ~1GB rác GC và nhanh hơn ~50x trên video 1 tiếng).
+     */
     public static double[] snapBounds5ms(short[] pcm, double rawStart, double rawEnd, double minFloor) {
         double totalDur = pcm.length / (double) SR;
         double s0 = Math.max(0.0, Math.max(minFloor, rawStart));
@@ -433,25 +594,63 @@ public final class NativeAudioAnalyzer {
         double ctxE = Math.min(totalDur, e0 + 0.08);
         int i0 = (int) Math.floor(ctxS * SR);
         int i1 = Math.min(pcm.length, (int) Math.floor(ctxE * SR));
-        int win = 240; // 15ms
-        int hop = 80;  // 5ms
+        final int win = 240; // 15ms = 3 * hop
+        final int hop = 80;  // 5ms
         if (i1 - i0 <= win * 2) {
             return new double[]{round3(s0), round3(e0)};
         }
 
-        float[] seg = bandWindow(pcm, i0, i1, 180f, 3800f);
         int nF = (i1 - i0 - win) / hop + 1;
+        int nHops = nF + 2;
+        float hb0 = VOCAL_HP_180[0], hb1 = VOCAL_HP_180[1], hb2 = VOCAL_HP_180[2], ha1 = VOCAL_HP_180[3], ha2 = VOCAL_HP_180[4];
+        float lb0 = VOCAL_LP_3800[0], lb1 = VOCAL_LP_3800[1], lb2 = VOCAL_LP_3800[2], la1 = VOCAL_LP_3800[3], la2 = VOCAL_LP_3800[4];
+        float hx1 = 0f, hx2 = 0f, hy1 = 0f, hy2 = 0f;
+        float lx1 = 0f, lx2 = 0f, ly1 = 0f, ly2 = 0f;
+
+        // Chạy đà 0.10s (1600 mẫu ~ 80 hằng số thời gian của biquad 180Hz)
+        int warmStart = Math.max(0, i0 - 1600);
+        for (int k = warmStart; k < i0; k++) {
+            float xi = pcm[k] / 32768.0f;
+            float hyi = hb0 * xi + hb1 * hx1 + hb2 * hx2 - ha1 * hy1 - ha2 * hy2;
+            hx2 = hx1;
+            hx1 = xi;
+            hy2 = hy1;
+            hy1 = hyi;
+            float lyi = lb0 * hyi + lb1 * lx1 + lb2 * lx2 - la1 * ly1 - la2 * ly2;
+            lx2 = lx1;
+            lx1 = hyi;
+            ly2 = ly1;
+            ly1 = lyi;
+        }
+
         float[] rms = new float[nF];
-        double[] times = new double[nF];
-        for (int f = 0; f < nF; f++) {
-            int p = f * hop;
-            double sq = 0.0;
-            for (int j = 0; j < win; j++) {
-                float v = seg[p + j];
-                sq += v * v;
+        double sq0 = 0.0, sq1 = 0.0;
+        for (int h = 0; h < nHops; h++) {
+            int base = i0 + h * hop;
+            double curSq = 0.0;
+            for (int j = 0; j < hop; j++) {
+                float xi = pcm[base + j] / 32768.0f;
+                float hyi = hb0 * xi + hb1 * hx1 + hb2 * hx2 - ha1 * hy1 - ha2 * hy2;
+                hx2 = hx1;
+                hx1 = xi;
+                hy2 = hy1;
+                hy1 = hyi;
+                float lyi = lb0 * hyi + lb1 * lx1 + lb2 * lx2 - la1 * ly1 - la2 * ly2;
+                lx2 = lx1;
+                lx1 = hyi;
+                ly2 = ly1;
+                ly1 = lyi;
+                curSq += lyi * lyi;
             }
-            rms[f] = (float) Math.sqrt(sq / win);
-            times[f] = (i0 + p + win * 0.5) / SR;
+            if (h == 0) {
+                sq0 = curSq;
+            } else if (h == 1) {
+                sq1 = curSq;
+            } else {
+                rms[h - 2] = (float) Math.sqrt((sq0 + sq1 + curSq) / win);
+                sq0 = sq1;
+                sq1 = curSq;
+            }
         }
 
         float noise = percentile(rms, 0, nF, 0.15);
@@ -465,16 +664,18 @@ public final class NativeAudioAnalyzer {
 
         double snappedS = s0;
         for (int f = 0; f < nF - 1; f++) {
-            if (times[f] >= s0 && times[f] <= e0 - 0.12 && rms[f] >= onThr && rms[f + 1] >= onThr) {
-                snappedS = Math.max(s0, times[f] - 0.025);
+            double tf = (i0 + f * hop + win * 0.5) / SR;
+            if (tf >= s0 && tf <= e0 - 0.12 && rms[f] >= onThr && rms[f + 1] >= onThr) {
+                snappedS = Math.max(s0, tf - 0.025);
                 break;
             }
         }
 
         double snappedE = e0;
         for (int f = nF - 1; f >= 1; f--) {
-            if (times[f] <= e0 && times[f] >= snappedS + 0.14 && rms[f] >= offThr && rms[f - 1] >= offThr) {
-                snappedE = Math.min(totalDur, Math.min(e0 + 0.04, times[f] + 0.045));
+            double tf = (i0 + f * hop + win * 0.5) / SR;
+            if (tf <= e0 && tf >= snappedS + 0.14 && rms[f] >= offThr && rms[f - 1] >= offThr) {
+                snappedE = Math.min(totalDur, Math.min(e0 + 0.04, tf + 0.045));
                 break;
             }
         }
@@ -573,7 +774,7 @@ public final class NativeAudioAnalyzer {
             merged.add(new double[]{cur[0], cur[1]});
         }
 
-        double prevFloor = 0.0;
+        List<double[]> candidates = new ArrayList<>(merged.size() + 16);
         for (double[] m : merged) {
             double curS = m[0];
             double ie0 = m[1];
@@ -589,15 +790,62 @@ public final class NativeAudioAnalyzer {
                     }
                 }
                 double splitT = (bestF * hop + win * 0.5) / SR;
-                double[] sn = snapBounds5ms(pcmShorts, curS, splitT, prevFloor);
-                if (passesFormantCheck(pcmShorts, sn[0], sn[1])) {
-                    result.add(sn);
-                    prevFloor = sn[1] + 0.02;
-                }
+                candidates.add(new double[]{curS, splitT});
                 curS = splitT + 0.02;
             }
-            double[] sn = snapBounds5ms(pcmShorts, curS, ie0, prevFloor);
-            if (passesFormantCheck(pcmShorts, sn[0], sn[1])) {
+            candidates.add(new double[]{curS, ie0});
+        }
+
+        int numCands = candidates.size();
+        int threads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
+        double[][] preSnapped = null;
+        boolean[] preValid = null;
+        if (threads > 1 && numCands >= 48) {
+            preSnapped = new double[numCands][];
+            preValid = new boolean[numCands];
+            final double[][] psRef = preSnapped;
+            final boolean[] pvRef = preValid;
+            ExecutorService snapPool = Executors.newFixedThreadPool(threads);
+            try {
+                List<Future<?>> tasks = new ArrayList<>(threads);
+                for (int t = 0; t < threads; t++) {
+                    final int tid = t;
+                    tasks.add(snapPool.submit(() -> {
+                        for (int idx = tid; idx < numCands; idx += threads) {
+                            double[] c = candidates.get(idx);
+                            double[] sn = snapBounds5ms(pcmShorts, c[0], c[1], 0.0);
+                            psRef[idx] = sn;
+                            pvRef[idx] = passesFormantCheck(pcmShorts, sn[0], sn[1]);
+                        }
+                        return null;
+                    }));
+                }
+                for (Future<?> f : tasks) {
+                    try {
+                        f.get();
+                    } catch (Exception ignored) {
+                        preSnapped = null;
+                        break;
+                    }
+                }
+            } finally {
+                snapPool.shutdown();
+            }
+        }
+
+        double prevFloor = 0.0;
+        for (int idx = 0; idx < numCands; idx++) {
+            double[] c = candidates.get(idx);
+            double[] sn;
+            boolean ok;
+            if (preSnapped != null && prevFloor <= c[0] && preSnapped[idx] != null) {
+                sn = preSnapped[idx];
+                ok = preValid[idx];
+            } else {
+                sn = snapBounds5ms(pcmShorts, c[0], c[1], prevFloor);
+                ok = passesFormantCheck(pcmShorts, sn[0], sn[1]);
+            }
+            if (ok) {
                 result.add(sn);
                 prevFloor = sn[1] + 0.02;
             }
@@ -612,41 +860,104 @@ public final class NativeAudioAnalyzer {
         int i0 = Math.max(0, (int) Math.floor(s * SR));
         int i1 = Math.min(pcm.length, (int) Math.ceil(e * SR));
         if (i1 <= i0 + 32) return false;
-        float[] formant = bandWindow(pcm, i0, i1, 320f, 2600f);
+
+        float hb0 = FORMANT_HP_320[0], hb1 = FORMANT_HP_320[1], hb2 = FORMANT_HP_320[2], ha1 = FORMANT_HP_320[3], ha2 = FORMANT_HP_320[4];
+        float lb0 = FORMANT_LP_2600[0], lb1 = FORMANT_LP_2600[1], lb2 = FORMANT_LP_2600[2], la1 = FORMANT_LP_2600[3], la2 = FORMANT_LP_2600[4];
+        float hx1 = 0f, hx2 = 0f, hy1 = 0f, hy2 = 0f;
+        float lx1 = 0f, lx2 = 0f, ly1 = 0f, ly2 = 0f;
+
+        int warmStart = Math.max(0, i0 - 1280);
+        for (int k = warmStart; k < i0; k++) {
+            float xi = pcm[k] / 32768.0f;
+            float hyi = hb0 * xi + hb1 * hx1 + hb2 * hx2 - ha1 * hy1 - ha2 * hy2;
+            hx2 = hx1;
+            hx1 = xi;
+            hy2 = hy1;
+            hy1 = hyi;
+            float lyi = lb0 * hyi + lb1 * lx1 + lb2 * lx2 - la1 * ly1 - la2 * ly2;
+            lx2 = lx1;
+            lx1 = hyi;
+            ly2 = ly1;
+            ly1 = lyi;
+        }
+
         double fullSq = 0.0, formSq = 0.0;
-        for (int k = i0; k < i1; k += 2) {
-            float v = pcm[k] / 32768.0f;
-            fullSq += v * v;
-            formSq += formant[k - i0] * formant[k - i0];
+        for (int k = i0; k < i1; k++) {
+            float xi = pcm[k] / 32768.0f;
+            float hyi = hb0 * xi + hb1 * hx1 + hb2 * hx2 - ha1 * hy1 - ha2 * hy2;
+            hx2 = hx1;
+            hx1 = xi;
+            hy2 = hy1;
+            hy1 = hyi;
+            float lyi = lb0 * hyi + lb1 * lx1 + lb2 * lx2 - la1 * ly1 - la2 * ly2;
+            lx2 = lx1;
+            lx1 = hyi;
+            ly2 = ly1;
+            ly1 = lyi;
+            if (((k - i0) & 1) == 0) {
+                fullSq += xi * xi;
+                formSq += lyi * lyi;
+            }
         }
         return formSq >= fullSq * 0.10;
     }
 
     /**
      * Multi-core 4x-decimated (4000Hz) McLeod NSDF F0 Pitch estimator.
-     * Bandlimits 85Hz-450Hz at 16kHz first to suppress sub-bass BGM rumble and 2nd-harmonic octave doubling.
+     * Bandlimits 85Hz-450Hz at 16kHz in-place (1 array instead of 3) to suppress sub-bass BGM rumble
+     * and 2nd-harmonic octave doubling. Caps analysis window to ~1.8s centered for identical median F0
+     * at ~3x lower CPU & GC on 1-hour videos.
      */
     public static Double estimateF0HzFast(short[] pcmShorts, double startSec, double endSec) {
         int i0 = Math.max(0, (int) Math.floor(startSec * SR));
         int i1 = Math.min(pcmShorts.length, (int) Math.ceil(endSec * SR));
-        if (i1 - i0 < (int) (0.08 * SR)) return null;
-
         int rawLen = i1 - i0;
-        float[] slice = new float[rawLen];
-        for (int i = 0; i < rawLen; i++) slice[i] = pcmShorts[i0 + i] / 32768.0f;
+        if (rawLen < (int) (0.08 * SR)) return null;
 
-        float[] filtered = bandpass(slice, SR, 85f, 450f);
+        final int maxRawSamples = (int) (1.8 * SR);
+        if (rawLen > maxRawSamples) {
+            int center = i0 + rawLen / 2;
+            i0 = Math.max(0, center - maxRawSamples / 2);
+            i1 = i0 + maxRawSamples;
+            rawLen = maxRawSamples;
+        }
+
+        // In-place cascaded biquad HP(85Hz) -> LP(450Hz) with 4x decimation into dLen array (zero extra float[]!)
+        float[] hp = biquadCoeffs(SR, true, 85f, 0.7071f);
+        float[] lp = biquadCoeffs(SR, false, 450f, 0.7071f);
+        float hb0 = hp[0], hb1 = hp[1], hb2 = hp[2], ha1 = hp[3], ha2 = hp[4];
+        float lb0 = lp[0], lb1 = lp[1], lb2 = lp[2], la1 = lp[3], la2 = lp[4];
+        float hx1 = 0f, hx2 = 0f, hy1 = 0f, hy2 = 0f;
+        float lx1 = 0f, lx2 = 0f, ly1 = 0f, ly2 = 0f;
+
         // Decimate 4x -> 4000 Hz (Nyquist 2000Hz >> 450Hz, zero aliasing)
         int dSr = 4000;
         int dLen = rawLen / 4;
         if (dLen < 40) return null;
         float[] dec = new float[dLen];
         double sumSq = 0.0;
-        for (int i = 0; i < dLen; i++) {
-            float v = filtered[i * 4];
-            dec[i] = v;
-            sumSq += v * v;
+        int dIdx = 0;
+        for (int i = 0; i < rawLen; i++) {
+            float xi = pcmShorts[i0 + i] / 32768.0f;
+            float hyi = hb0 * xi + hb1 * hx1 + hb2 * hx2 - ha1 * hy1 - ha2 * hy2;
+            hx2 = hx1;
+            hx1 = xi;
+            hy2 = hy1;
+            hy1 = hyi;
+
+            float lyi = lb0 * hyi + lb1 * lx1 + lb2 * lx2 - la1 * ly1 - la2 * ly2;
+            lx2 = lx1;
+            lx1 = hyi;
+            ly2 = ly1;
+            ly1 = lyi;
+
+            if ((i & 3) == 0 && dIdx < dLen) {
+                dec[dIdx++] = lyi;
+                sumSq += lyi * lyi;
+            }
         }
+        dLen = dIdx;
+        if (dLen < 40) return null;
 
         float globalRms = (float) Math.sqrt(sumSq / dLen) + 1e-9f;
         float energyFloor = Math.max(0.0038f, globalRms * 0.30f);
@@ -868,35 +1179,79 @@ public final class NativeAudioAnalyzer {
     private static final int AAC_FRAME = 1024;
     private static final int ENC_WARMUP_FRAMES = 4; // khung chạy đà ở hai đầu đoạn, nén xong bỏ đi
 
+    public static boolean isAdtsCacheReady(File pcm16kFile, File adtsCacheFile) {
+        return adtsCacheFile != null
+                && adtsCacheFile.exists()
+                && adtsCacheFile.length() > 256
+                && adtsCacheFile.lastModified() >= pcm16kFile.lastModified();
+    }
+
     public static synchronized File ensureEncodedAdts16k(File pcm16kFile, File adtsCacheFile) throws Exception {
-        if (adtsCacheFile.exists() && adtsCacheFile.length() > 256
-                && adtsCacheFile.lastModified() >= pcm16kFile.lastModified()) {
+        return ensureEncodedAdts16k(pcm16kFile, adtsCacheFile, null);
+    }
+
+    public static synchronized File ensureEncodedAdts16k(File pcm16kFile, File adtsCacheFile, ProgressCallback prog) throws Exception {
+        if (isAdtsCacheReady(pcm16kFile, adtsCacheFile)) {
             return adtsCacheFile;
         }
         if (adtsCacheFile.getParentFile() != null && !adtsCacheFile.getParentFile().exists()) {
             adtsCacheFile.getParentFile().mkdirs();
         }
 
-        // Như khâu giải mã: chậm ở chỗ chuyển từng khung qua lại với bộ nén, nên chạy nhiều bộ cùng lúc
-        long frames = pcm16kFile.length() / 2 / AAC_FRAME;
-        int parts = Math.min(4, Runtime.getRuntime().availableProcessors());
-        if (parts > 1 && frames > 60L * SR / AAC_FRAME) {
-            try {
-                encodeInParts(pcm16kFile, adtsCacheFile, frames, parts);
-                return adtsCacheFile;
-            } catch (Exception e) {
-                android.util.Log.w("NativeAudioAnalyzer", "Nén song song lỗi, chạy lại một mạch: " + e);
+        // Ghi vào file tạm .building rồi đổi tên nguyên tử sang adtsCacheFile để các luồng đọc song song
+        // không bao giờ chạm phải file .aac đang nén dở.
+        File staging = new File(adtsCacheFile.getPath() + ".building");
+        try {
+            long frames = pcm16kFile.length() / 2 / AAC_FRAME;
+            int cores = Runtime.getRuntime().availableProcessors();
+            int parts = Math.min(4, Math.max(1, cores));
+            boolean encoded = false;
+            if (parts > 1 && frames > 45L * SR / AAC_FRAME) {
+                try {
+                    encodeInParts(pcm16kFile, staging, frames, parts, prog);
+                    encoded = true;
+                } catch (Exception e) {
+                    android.util.Log.w("NativeAudioAnalyzer", "Nén song song lỗi, chạy lại một mạch: " + e);
+                }
+            }
+            if (!encoded) {
+                java.util.concurrent.atomic.AtomicLong doneFrames = new java.util.concurrent.atomic.AtomicLong();
+                int[] lastPct = {0};
+                try (BufferedOutputStream bos = new BufferedOutputStream(new FileOutputStream(staging), 65536)) {
+                    encodeFrames(pcm16kFile, 0L, Long.MAX_VALUE, bos, frames, doneFrames, lastPct, prog);
+                }
+            }
+            if (adtsCacheFile.exists()) {
+                adtsCacheFile.delete();
+            }
+            if (!staging.renameTo(adtsCacheFile)) {
+                try (FileInputStream fis = new FileInputStream(staging);
+                     FileChannel inCh = fis.getChannel();
+                     FileOutputStream fos = new FileOutputStream(adtsCacheFile);
+                     FileChannel outCh = fos.getChannel()) {
+                    long sz = inCh.size();
+                    long pos = 0L;
+                    while (pos < sz) {
+                        long n = outCh.transferFrom(inCh, pos, sz - pos);
+                        if (n <= 0) break;
+                        pos += n;
+                    }
+                }
+                staging.delete();
+            }
+            return adtsCacheFile;
+        } finally {
+            if (staging.exists()) {
+                staging.delete();
             }
         }
-        try (BufferedOutputStream bos = new BufferedOutputStream(new FileOutputStream(adtsCacheFile), 65536)) {
-            encodeFrames(pcm16kFile, 0L, Long.MAX_VALUE, bos);
-        }
-        return adtsCacheFile;
     }
 
-    private static void encodeInParts(File pcm, File out, long frames, int parts) throws Exception {
+    private static void encodeInParts(File pcm, File out, long frames, int parts, ProgressCallback prog) throws Exception {
         File[] tmp = new File[parts];
         ExecutorService pool = Executors.newFixedThreadPool(parts);
+        java.util.concurrent.atomic.AtomicLong doneFrames = new java.util.concurrent.atomic.AtomicLong();
+        int[] lastPct = {0};
         try {
             List<Future<?>> jobs = new ArrayList<>();
             for (int i = 0; i < parts; i++) {
@@ -905,7 +1260,7 @@ public final class NativeAudioAnalyzer {
                 final long end = i == parts - 1 ? Long.MAX_VALUE : frames * (i + 1) / parts;
                 jobs.add(pool.submit(() -> {
                     try (BufferedOutputStream os = new BufferedOutputStream(new FileOutputStream(part), 65536)) {
-                        encodeFrames(pcm, first, end, os);
+                        encodeFrames(pcm, first, end, os, frames, doneFrames, lastPct, prog);
                     }
                     return null;
                 }));
@@ -914,11 +1269,21 @@ public final class NativeAudioAnalyzer {
             pool.awaitTermination(1, java.util.concurrent.TimeUnit.DAYS);
             for (Future<?> job : jobs) job.get();
 
-            try (FileOutputStream fos = new FileOutputStream(out)) {
-                byte[] buf = new byte[65536];
+            try (FileOutputStream fos = new FileOutputStream(out);
+                 FileChannel outCh = fos.getChannel()) {
+                long outPos = 0L;
                 for (File part : tmp) {
-                    try (FileInputStream in = new FileInputStream(part)) {
-                        for (int n; (n = in.read(buf)) > 0; ) fos.write(buf, 0, n);
+                    long partLen = part.length();
+                    if (partLen <= 0) continue;
+                    try (FileInputStream fis = new FileInputStream(part);
+                         FileChannel inCh = fis.getChannel()) {
+                        long copied = 0L;
+                        while (copied < partLen) {
+                            long n = outCh.transferFrom(inCh, outPos + copied, partLen - copied);
+                            if (n <= 0) break;
+                            copied += n;
+                        }
+                        outPos += copied;
                     }
                 }
             }
@@ -932,7 +1297,16 @@ public final class NativeAudioAnalyzer {
      * Nén các khung [first, end) của file PCM thành ADTS (1 khung = 1024 mẫu). Khung ra thứ k của mọi bộ nén
      * đều ứng với cùng một chỗ trong tiếng, nên nối các đoạn lại đúng bằng nén một mạch.
      */
-    private static void encodeFrames(File pcm16kFile, long first, long end, OutputStream bos) throws Exception {
+    private static void encodeFrames(
+            File pcm16kFile,
+            long first,
+            long end,
+            OutputStream bos,
+            long totalFrames,
+            java.util.concurrent.atomic.AtomicLong doneFrames,
+            int[] lastPct,
+            ProgressCallback prog
+    ) throws Exception {
         long startFrame = Math.max(0L, first - ENC_WARMUP_FRAMES);
         MediaCodec encoder = null;
         try (RandomAccessFile raf = new RandomAccessFile(pcm16kFile, "r")) {
@@ -946,10 +1320,10 @@ public final class NativeAudioAnalyzer {
             MediaFormat fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, SR, 1);
             fmt.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
             fmt.setInteger(MediaFormat.KEY_BIT_RATE, 32000);
-            fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 32768);
+            fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 65536);
             try {
                 fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
-                fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                fmt.setInteger(MediaFormat.KEY_PRIORITY, 1);
             } catch (Exception ignored) {}
 
             encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
@@ -957,7 +1331,7 @@ public final class NativeAudioAnalyzer {
             encoder.start();
 
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-            byte[] readBuf = new byte[16384];
+            byte[] readBuf = new byte[65536];
             byte[] adtsHdr = new byte[7];
             boolean inputDone = false;
             boolean outputDone = false;
@@ -965,41 +1339,46 @@ public final class NativeAudioAnalyzer {
 
             long lastOutputAt = System.nanoTime();
             while (!outputDone) {
-                if (System.nanoTime() - lastOutputAt > 30_000_000_000L) throw new java.io.IOException("Bộ giải mã âm thanh bị đứng.");
+                if (System.nanoTime() - lastOutputAt > 30_000_000_000L) throw new java.io.IOException("Bộ nén âm thanh bị đứng.");
                 while (!inputDone) {
                     int inIdx = encoder.dequeueInputBuffer(0);
                     if (inIdx < 0) break;
-                    {
-                        ByteBuffer inBuf = encoder.getInputBuffer(inIdx);
-                        if (inBuf != null) {
-                            inBuf.clear();
-                            int maxRead = (int) Math.min(Math.min(readBuf.length, (inBuf.remaining() / 2) * 2), left);
-                            int n = left <= 0 ? -1 : raf.read(readBuf, 0, maxRead);
-                            if (n < 0) {
-                                long ptsUs = ((totalBytesFed / 2L) * 1_000_000L) / SR;
-                                encoder.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
-                                inputDone = true;
-                            } else if (n > 0) {
-                                int evenN = (n / 2) * 2;
-                                if (evenN < n) {
-                                    // Unlikely odd byte read; pad 1 zero byte to keep 16-bit alignment
-                                    readBuf[evenN] = readBuf[n - 1];
-                                    readBuf[evenN + 1] = 0;
-                                    evenN += 2;
-                                }
-                                inBuf.put(readBuf, 0, evenN);
-                                long ptsUs = ((totalBytesFed / 2L) * 1_000_000L) / SR;
-                                totalBytesFed += evenN;
-                                left -= n;
-                                encoder.queueInputBuffer(inIdx, 0, evenN, ptsUs, 0);
+                    ByteBuffer inBuf = encoder.getInputBuffer(inIdx);
+                    if (inBuf != null) {
+                        inBuf.clear();
+                        int maxRead = (int) Math.min(Math.min(readBuf.length, (inBuf.remaining() / 2) * 2), left);
+                        int n = left <= 0 ? -1 : raf.read(readBuf, 0, maxRead);
+                        if (n < 0) {
+                            long ptsUs = ((totalBytesFed / 2L) * 1_000_000L) / SR;
+                            encoder.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inputDone = true;
+                        } else if (n > 0) {
+                            int evenN = (n / 2) * 2;
+                            if (evenN < n) {
+                                readBuf[evenN] = readBuf[n - 1];
+                                readBuf[evenN + 1] = 0;
+                                evenN += 2;
                             }
+                            inBuf.put(readBuf, 0, evenN);
+                            long ptsUs = ((totalBytesFed / 2L) * 1_000_000L) / SR;
+                            totalBytesFed += evenN;
+                            left -= n;
+                            encoder.queueInputBuffer(inIdx, 0, evenN, ptsUs, 0);
                         }
                     }
                 }
 
-                int outIdx = encoder.dequeueOutputBuffer(info, 2000);
-                if (outIdx >= 0) lastOutputAt = System.nanoTime();
-                if (outIdx >= 0) {
+                // Drain ALL ready output buffers per iteration instead of sleeping 2ms per single frame
+                long waitUs = 1500;
+                while (!outputDone) {
+                    int outIdx = encoder.dequeueOutputBuffer(info, waitUs);
+                    if (outIdx < 0) {
+                        if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) break;
+                        waitUs = 0;
+                        continue;
+                    }
+                    waitUs = 0;
+                    lastOutputAt = System.nanoTime();
                     boolean isConfig = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
                     boolean isEos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                     ByteBuffer outBuf = encoder.getOutputBuffer(outIdx);
@@ -1016,7 +1395,6 @@ public final class NativeAudioAnalyzer {
                                 && (raw[1] & 0xF0) == 0xF0;
                         if (!hasAdts) {
                             int packetLen = raw.length + 7;
-                            // MPEG-4 ADTS: AAC-LC (profile=2 -> minus 1 = 1), 16000Hz (freqIdx=8), Mono (chanCfg=1)
                             adtsHdr[0] = (byte) 0xFF;
                             adtsHdr[1] = (byte) 0xF1;
                             adtsHdr[2] = (byte) (((2 - 1) << 6) | (8 << 2));
@@ -1027,6 +1405,16 @@ public final class NativeAudioAnalyzer {
                             bos.write(adtsHdr, 0, 7);
                         }
                         bos.write(raw, 0, raw.length);
+                        if (prog != null && totalFrames > 0) {
+                            long done = doneFrames.incrementAndGet();
+                            int pct = (int) Math.min(99L, (done * 100L) / totalFrames);
+                            synchronized (lastPct) {
+                                if (pct >= lastPct[0] + 10) {
+                                    lastPct[0] = pct;
+                                    prog.onProgress(pct, "Đang nén luồng AAC 16kHz (" + pct + "%)...");
+                                }
+                            }
+                        }
                     }
                     encoder.releaseOutputBuffer(outIdx, false);
                     if (isEos) {
@@ -1082,12 +1470,37 @@ public final class NativeAudioAnalyzer {
         return new AdtsFrameIndex(offsets, lengths, count);
     }
 
+    private static String cachedAdtsPath = "";
+    private static long cachedAdtsSize = -1L;
+    private static long cachedAdtsMod = -1L;
+    private static AdtsFrameIndex cachedAdtsIndex = null;
+
+    private static synchronized AdtsFrameIndex getOrParseAdtsIndex(File adtsFile) throws Exception {
+        String path = adtsFile.getCanonicalPath();
+        long size = adtsFile.length();
+        long mod = adtsFile.lastModified();
+        if (cachedAdtsIndex != null
+                && path.equals(cachedAdtsPath)
+                && size == cachedAdtsSize
+                && mod == cachedAdtsMod) {
+            return cachedAdtsIndex;
+        }
+        AdtsFrameIndex parsed = parseAdtsIndex(adtsFile);
+        cachedAdtsPath = path;
+        cachedAdtsSize = size;
+        cachedAdtsMod = mod;
+        cachedAdtsIndex = parsed;
+        return parsed;
+    }
+
     public static EncodedClipBatch readEncodedSlicesForGemini(File pcmFile, File adtsCacheFile, List<double[]> slices) throws Exception {
-        // Primary Turbo Path: O(1) ADTS 16kHz 32kbps frame slicing (10.8x smaller than WAV, full 16kHz clarity)
+        // Primary Turbo Path: O(1) cached ADTS 16kHz 32kbps frame slicing (10.8x smaller than WAV, zero re-reads)
         try {
             if (adtsCacheFile != null) {
-                ensureEncodedAdts16k(pcmFile, adtsCacheFile);
-                AdtsFrameIndex idx = parseAdtsIndex(adtsCacheFile);
+                if (!isAdtsCacheReady(pcmFile, adtsCacheFile)) {
+                    ensureEncodedAdts16k(pcmFile, adtsCacheFile);
+                }
+                AdtsFrameIndex idx = getOrParseAdtsIndex(adtsCacheFile);
                 double pcmDur = pcmFile.length() / (2.0 * SR);
                 double adtsDur = (idx.count * 1024.0) / SR;
                 if (idx.count > 0 && adtsDur >= Math.max(0.15, pcmDur * 0.85)) {

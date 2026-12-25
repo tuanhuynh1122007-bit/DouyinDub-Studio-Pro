@@ -922,3 +922,164 @@ def test_band_filter_in_blocks_matches_whole_signal():
     whole = stt_service._band_filter(audio, sr, gain, n_fft=1 << 19)  # một khối duy nhất
     blocks = stt_service._band_filter(audio, sr, gain, n_fft=1 << 16)  # nhiều khối
     assert float(np.sqrt(np.mean((whole - blocks) ** 2))) < 1e-3
+
+def _ffmpeg(*args):
+    import subprocess
+
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True, env=config.get_subprocess_env())
+
+
+def test_ensure_playable_keeps_the_original_video_and_newer_edits(isolated_projects_dir, monkeypatch):
+    client = TestClient(main.app)
+    pid = "playable01"
+    pdir = config.get_project_dir(pid)
+    source = pdir / "source.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10", "-c:v", "libx265", "-tag:v", "hev1", source)
+    original = source.read_bytes()
+    job_manager.save_project(Project(id=pid, title="cũ"))
+    url = f"/api/projects/{pid}/source-video"
+    assert client.get(url).content == original
+
+    real = main.ensure_browser_compatible_h264
+
+    def convert_while_user_edits(*args, **kwargs):
+        done = real(*args, **kwargs)
+        job_manager.save_project(Project(id=pid, title="vừa sửa"))
+        return done
+
+    monkeypatch.setattr(main, "ensure_browser_compatible_h264", convert_while_user_edits)
+    assert client.post(f"/api/projects/{pid}/ensure-playable?force=1").json() == {"transcoded": True}
+    assert source.read_bytes() == original
+    assert job_manager.load_project(pid).title == "vừa sửa"
+    playable = pdir / main.PLAYABLE_VIDEO_NAME
+    assert downloader.probe_media(playable)["video_codec"] == "h264"
+    assert client.get(url).content == playable.read_bytes()
+    assert not list(pdir.glob("*.part.mp4"))
+    # Lần sau dùng lại, không chuyển mã nữa
+    assert client.post(f"/api/projects/{pid}/ensure-playable?force=1").json() == {"transcoded": False}
+
+
+def test_converting_a_video_with_odd_sides(tmp_path):
+    video = tmp_path / "odd.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "testsrc=duration=1:size=161x121:rate=10", "-c:v", "libx264", "-pix_fmt", "yuv444p", video)
+    assert downloader.ensure_browser_compatible_h264(video) is True
+    meta = downloader.probe_media(video)
+    assert (meta["width"], meta["height"], meta["pix_fmt"]) == (160, 120, "yuv420p")
+
+
+def test_app_stays_responsive_while_an_upload_is_converted(isolated_projects_dir, monkeypatch):
+    import threading
+
+    import httpx
+
+    started, release = threading.Event(), threading.Event()
+
+    def slow_import(src, project_dir):
+        started.set()
+        assert release.wait(10)
+        raise RuntimeError("file hỏng")
+
+    monkeypatch.setattr(main, "import_local_video_file", slow_import)
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+            upload = asyncio.create_task(client.post("/api/projects/upload", files={"file": ("a.mp4", b"x")}))
+            try:
+                while not started.is_set():
+                    await asyncio.sleep(0.01)
+                listed = await asyncio.wait_for(client.get("/api/projects"), 5)
+            finally:
+                release.set()
+            return listed, await upload
+
+    listed, upload = asyncio.run(scenario())
+    assert listed.status_code == 200
+    assert upload.status_code == 400 and "file hỏng" in upload.json()["detail"]
+    assert not list(isolated_projects_dir[0].iterdir())
+
+
+# ---------------------------------------------------------------------------
+# Tách lời đủ câu, xưng hô cậu - tôi
+# ---------------------------------------------------------------------------
+def _lines(prefix, rows):
+    return [Segment(id=f"{prefix}{i}", index=i, start=s, end=e, source_text=t) for i, (s, e, t) in enumerate(rows, 1)]
+
+
+CAPTIONS = [
+    (0.0, 1.0, "你换新手机了"), (1.0, 2.0, "旧的卖转转了吗"), (2.2, 3.2, "我对比过了"),
+    (3.2, 4.4, "他家价格真挺公道的"), (6.0, 8.0, "五色灵果换灵片换火麟"), (9.0, 11.4, "这么快就熟悉了山海规则"), (15.0, 16.0, "夜露古粉"),
+]
+
+
+def test_every_caption_line_survives_when_captions_match_the_speech():
+    heard = _lines("a", [
+        (0.1, 1.9, "你换新手机了旧的卖转转了吗"), (2.2, 3.1, "我对比过了，"), (3.2, 4.4, "他家价格真挺公道的，"),
+        (6.4, 7.9, "What the fuck?"), (10.6, 11.3, "我吸了山海。"), (12.5, 13.5, "没有字幕的话"),
+    ])
+    out = stt_service.align_audio_with_ocr_segments(heard, _lines("o", CAPTIONS))
+    texts = [s.source_text for s in out]
+    assert [t for t in texts if t != "没有字幕的话"] == [t for _, _, t in CAPTIONS]
+    assert "没有字幕的话" in texts  # câu nói không có phụ đề vẫn giữ
+    assert all(a.end <= b.start for a, b in zip(out, out[1:]))
+
+
+def test_signs_and_bilingual_captions_do_not_replace_the_speech():
+    heard = _lines("a", [(i * 2.0, i * 2.0 + 1.5, t) for i, t in enumerate(["今天天气不错", "我们去吃饭吧", "你想吃什么呢", "随便你来决定"])])
+    signs = _lines("o", [(s.start, s.end, "照山楼药材铺") for s in heard])
+    bilingual = _lines("o", [(s.start, s.end, s.source_text + " The weather is really nice today") for s in heard])
+    assert not stt_service._captions_match_speech(heard, signs)
+    assert not stt_service._captions_match_speech(heard, bilingual)
+
+
+def test_text_copied_from_neighbour_clips_is_asked_again_alone(monkeypatch, tmp_path):
+    islands = [(0.0, 1.0), (1.2, 2.0), (2.5, 4.0)]
+    copied = "我是本地的吧有趣情报自己送上门了"
+    asked = []
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *exc): return False
+
+        def post(self, url, json=None):
+            clips = sum("inlineData" in p for p in json["contents"][0]["parts"])
+            asked.append(clips)
+            rows = [{"idx": 0, "text": "几位"}] if clips == 1 else [
+                {"idx": 0, "text": "你好"}, {"idx": 1, "text": copied}, {"idx": 2, "text": "不是本地的吧"}]
+            body = {"candidates": [{"content": {"parts": [{"text": __import__("json").dumps(rows)}]}}]}
+            return SimpleNamespace(status_code=200, text="", json=lambda: body)
+
+    monkeypatch.setattr(stt_service.httpx, "Client", Client)
+    monkeypatch.setattr(stt_service, "_encode_adts_aac_16k", lambda *a: b"\0" * 1000)
+    monkeypatch.setattr(stt_service, "_parse_adts_frames", lambda b: [(i, 1) for i in range(100)])
+    got, missed, _ = stt_service._try_gemini_adts_batch_stt(
+        tmp_path / "a.wav", tmp_path / "a.aac", islands, "zh", {"gemini_api_key": "k"})
+    assert got == {0: "你好", 1: "几位", 2: "不是本地的吧"}
+    assert missed == [] and asked == [3, 1]
+
+
+def test_friends_style_says_toi_and_cau(isolated_projects_dir):
+    cfg = TranslationConfig(style="friends")
+    eff = vi_polisher.resolve_effective_pronouns(cfg, title="Ngộ Không")
+    say = lambda t: vi_polisher.apply_pronouns_to_text(t, eff)
+    assert say("Ta biết rõ các ngươi muốn gì") == "Tôi biết rõ các cậu muốn gì"
+    assert say("Ngươi đang làm gì thế?") == "Cậu đang làm gì thế?"
+    assert say("Bạn bè của cậu bé") == "Bạn bè của cậu bé"
+    prompt = translator._build_llm_system_prompt(eff)
+    assert 'Ngôi 2 số ít: "cậu"' in prompt and "'cậu đổi máy mới à?'" in prompt
+    # Lưu và mở lại dự án với kiểu mới
+    client = TestClient(main.app)
+    pid = "friends01"
+    config.get_project_dir(pid)
+    job_manager.save_project(Project(id=pid, title="x"))
+    body = {**client.get(f"/api/projects/{pid}").json(), "translation_config": cfg.model_dump()}
+    assert client.put(f"/api/projects/{pid}", json=body).status_code == 200
+    assert client.get(f"/api/projects/{pid}").json()["translation_config"]["style"] == "friends"
+
+
+def test_whisper_echo_of_its_own_prompt_is_not_a_line():
+    prompt = "以下是简体中文影视配音对话，请准确添加标点符号。"
+    rows = _lines("a", [(0, 1, "请准确添加标点符号。"), (1, 2, "对话"), (2, 3, "我们走吧，请准确添加")])
+    assert [s.id for s in stt_service._drop_prompt_echo(rows, prompt)] == ["a2", "a3"]
+    assert stt_service._drop_prompt_echo(rows, None) == rows

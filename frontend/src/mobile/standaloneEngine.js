@@ -25,6 +25,9 @@ import {
 } from './audioDsp'
 import {
   polishViLineMobile,
+  bareText,
+  captionsFirst,
+  captionsMatchSpeech,
   resolveEffectivePronounsMobile,
   tightenForBudgetMobile,
   computeSegmentBudget,
@@ -52,6 +55,27 @@ const NativeStudio = registerPlugin('NativeStudio')
 const DB_NAME = 'douyindub_standalone_v1'
 const mediaRegistry = new Map() // projectId -> { source, thumb, dub, output, segs: {} }
 const jobsMap = new Map()
+let localMediaServer = null // { url: 'http://127.0.0.1:PORT', token: '...' }
+let mediaServerPromise = null
+
+async function ensureLocalMediaServer() {
+  if (localMediaServer?.url) return localMediaServer
+  if (!isStandaloneNativeApp() || typeof NativeStudio.getMediaServerInfo !== 'function') return null
+  if (!mediaServerPromise) {
+    mediaServerPromise = NativeStudio.getMediaServerInfo()
+      .then((info) => {
+        if (info?.url && info?.token) {
+          localMediaServer = { url: info.url, token: info.token }
+        }
+        return localMediaServer
+      })
+      .catch(() => null)
+      .finally(() => {
+        mediaServerPromise = null
+      })
+  }
+  return mediaServerPromise
+}
 
 const DEFAULT_SETTINGS = {
   translation_provider: 'auto',
@@ -126,6 +150,10 @@ async function idbGetAll(storeName) {
 
 function toWebViewUrl(absPath, version = '') {
   if (!absPath) return ''
+  if (localMediaServer?.url && localMediaServer?.token) {
+    const vPart = version ? `&v=${encodeURIComponent(String(version))}` : ''
+    return `${localMediaServer.url}/media?token=${localMediaServer.token}&path=${encodeURIComponent(absPath)}${vPart}`
+  }
   const converted = Capacitor.convertFileSrc(absPath)
   if (!version) return converted
   return `${converted}${converted.includes('?') ? '&' : '?'}v=${version}`
@@ -136,6 +164,7 @@ function syncProjectMediaRegistry(proj) {
   const paths = proj._native_paths || {}
   mediaRegistry.set(proj.id, {
     source: paths.source || '',
+    playable: paths.playable || '',
     thumb: paths.thumb || '',
     dub: paths.dub || '',
     output: paths.output || '',
@@ -310,8 +339,10 @@ function runMobileJob(job, asyncFn) {
 // Video Probe & Thumbnail Capture + 3-Tier Douyin No-Watermark Downloader
 // ---------------------------------------------------------------------------
 async function probeVideoAndCreateThumbnail(projectId, absVideoPath) {
+  await ensureLocalMediaServer()
   const videoUrl = toWebViewUrl(absVideoPath, Date.now())
   const video = document.createElement('video')
+  video.crossOrigin = 'anonymous' // video đến từ http://127.0.0.1: thiếu CORS thì canvas.toDataURL bị chặn, mất ảnh bìa
   video.muted = true
   video.playsInline = true
   video.preload = 'metadata'
@@ -435,6 +466,11 @@ async function resolveAndDownloadDouyinMobile(urlOrText, projectId, settings, on
         const data = JSON.parse(rawJson)
         const jsonStr = JSON.stringify(data)
         const urlMatches = jsonStr.match(/https?:\\?\/\\?\/[^"'\s]+play(?:wm)?[^"'\s]*/gi) || []
+        // Ưu tiên luồng H.264 (avc1) trước ByteVC1/HEVC (hev1) để WebView <video> luôn giải mã được hình
+        urlMatches.sort((a, b) => {
+          const score = (u) => (/bytevc1|h265|hevc/i.test(u) ? 2 : /h264/i.test(u) ? 0 : 1)
+          return score(a) - score(b)
+        })
         const titleMatch = jsonStr.match(/"desc"\s*:\s*"([^"]*)"/)
         const title = titleMatch ? titleMatch[1].slice(0, 80) : 'Video Douyin'
 
@@ -473,7 +509,8 @@ async function resolveAndDownloadDouyinMobile(urlOrText, projectId, settings, on
   if (apiResp.status === 200) {
     const parsed = JSON.parse(apiResp.text || '{}')
     const info = parsed?.data || {}
-    let playUrl = info.hdplay || info.play || ''
+    // Ưu tiên info.play (chuẩn H.264 avc1 sạch logo) trước info.hdplay (thường là ByteVC1 hev1 gây mất hình trên WebView)
+    let playUrl = info.play || info.hdplay || ''
     if (playUrl && playUrl.startsWith('/')) {
       playUrl = `https://www.tikwm.com${playUrl}`
     }
@@ -709,7 +746,10 @@ async function rebuildDubPreviewMobile(project) {
 // Public Standalone API & Media URLs (100% Drop-in Compatible with client.js)
 // ---------------------------------------------------------------------------
 export const standaloneMediaUrls = {
-  sourceVideo: (id, v = '') => toWebViewUrl(mediaRegistry.get(id)?.source, v),
+  sourceVideo: (id, v = '') => {
+    const entry = mediaRegistry.get(id)
+    return toWebViewUrl(entry?.playable || entry?.source, v)
+  },
   dubPreview: (id, v = '') => toWebViewUrl(mediaRegistry.get(id)?.dub, v),
   segmentAudio: (id, segId, v = '') => toWebViewUrl(mediaRegistry.get(id)?.segs?.[segId], v),
   outputVideo: (id, _download = false, v = '') => toWebViewUrl(mediaRegistry.get(id)?.output, v),
@@ -737,9 +777,10 @@ function alignAudioWithOcrMobile(audioSegs, ocrSegs) {
   if (!audioSegs || !audioSegs.length) return ocrSegs
 
   const usedOcr = new Set()
-  const fused = []
+  const trusted = captionsMatchSpeech(audioSegs, ocrSegs)
+  const fused = trusted ? captionsFirst(audioSegs, ocrSegs) : []
 
-  for (const aSeg of audioSegs) {
+  for (const aSeg of trusted ? [] : audioSegs) {
     const aDur = Math.max(0.18, aSeg.end - aSeg.start)
     const strong = []
     for (const oSeg of ocrSegs) {
@@ -755,8 +796,8 @@ function alignAudioWithOcrMobile(audioSegs, ocrSegs) {
 
     if (strong.length === 1) {
       const oSeg = strong[0]
-      const aNorm = String(aSeg.source_text || '').replace(/[\W_]+/g, '')
-      const oNorm = String(oSeg.source_text || '').replace(/[\W_]+/g, '')
+      const aNorm = bareText(aSeg.source_text)
+      const oNorm = bareText(oSeg.source_text)
       const ratio = oNorm.length / Math.max(1, aNorm.length)
       const copy = { ...aSeg }
       if (oNorm && ratio >= 0.50 && ratio <= 1.85) {
@@ -810,7 +851,7 @@ function alignAudioWithOcrMobile(audioSegs, ocrSegs) {
 
 export const standaloneApi = {
   async health() {
-    const settings = await loadSettingsMobile()
+    const [settings] = await Promise.all([loadSettingsMobile(), ensureLocalMediaServer()])
     return {
       status: 'ok',
       standalone_apk: true,
@@ -832,6 +873,7 @@ export const standaloneApi = {
   },
 
   async listProjects() {
+    await ensureLocalMediaServer()
     const all = await idbGetAll('projects')
     all.sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')))
     for (const p of all) syncProjectMediaRegistry(p)
@@ -853,10 +895,44 @@ export const standaloneApi = {
   },
 
   async getProject(id) {
+    await ensureLocalMediaServer()
     const proj = await idbGet('projects', id)
     if (!proj) throw new Error('Không tìm thấy dự án trên điện thoại.')
     syncProjectMediaRegistry(proj)
     return proj
+  },
+
+  async ensurePlayableVideo(id, { force = false, onProgress = null } = {}) {
+    await standaloneApi.getProject(id)
+    if (typeof NativeStudio.ensurePlayableVideoNative !== 'function') {
+      return { playable: '', transcoded: false }
+    }
+    let listenerHandle = null
+    try {
+      if (onProgress && typeof NativeStudio.addListener === 'function') {
+        listenerHandle = await NativeStudio.addListener('videoCompatProgress', (ev) => {
+          if (ev && typeof ev.progress === 'number') {
+            onProgress(ev.progress, ev.step || 'Đang đồng bộ hình H.264 tương thích...')
+          }
+        }).catch(() => null)
+      }
+      const res = await NativeStudio.ensurePlayableVideoNative({
+        srcRelPath: `projects/${id}/source.mp4`,
+        dstRelPath: `projects/${id}/playable_h264.mp4`,
+        force: Boolean(force),
+      })
+      if (res?.path && res.isDistinctFile) {
+        // Chuyển mã mất hàng phút: đọc lại bản mới nhất rồi mới ghi, không đè lên chỉnh sửa vừa lưu
+        const proj = await standaloneApi.getProject(id)
+        await saveProjectMobile({ ...proj, _native_paths: { ...(proj._native_paths || {}), playable: res.path } })
+        return { playable: res.path, transcoded: Boolean(res.transcoded) }
+      }
+      return { playable: '', transcoded: false }
+    } finally {
+      if (listenerHandle && typeof listenerHandle.remove === 'function') {
+        await listenerHandle.remove().catch(() => {})
+      }
+    }
   },
 
   async saveProject(id, project) {
@@ -902,6 +978,7 @@ export const standaloneApi = {
   },
 
   async pickAndUploadVideoNative(onProgress = null) {
+    await ensureLocalMediaServer()
     let listenerHandle = null
     try {
       if (onProgress && typeof NativeStudio.addListener === 'function') {
@@ -939,6 +1016,7 @@ export const standaloneApi = {
   },
 
   async uploadVideo(file, onProgress = null) {
+    await ensureLocalMediaServer()
     if (!file) {
       return standaloneApi.pickAndUploadVideoNative(onProgress)
     }
@@ -1068,13 +1146,10 @@ export const standaloneApi = {
           const adtsRelPath = audioAnalysis?.adtsRelPath || pcmRelPath.replace(/\.pcm$/, '.aac')
           const geminiKey = (settings.gemini_api_key || '').trim()
           const hasGeminiKey = Boolean(geminiKey)
-          let fallbackPcm = null
-          if (!hasGeminiKey) {
-            fallbackPcm = await extractProjectAudioPcm(id, 16000)
-          }
-
+          // Không giải mã sẵn toàn bộ 115MB PCM vào WebView RAM: transcribeIslandsMobile sẽ cắt trực tiếp
+          // từng đoạn nhỏ qua readWavBatch từ cache audio_16k.pcm (nhanh hơn ~100x, <2MB RAM).
           const rawSegs = await transcribeIslandsMobile({
-            pcm16k: fallbackPcm,
+            pcm16k: null,
             loadFallbackPcm: () => extractProjectAudioPcm(id, 16000),
             nativeGeminiAudioBatch: hasGeminiKey
               ? ({ modelId, promptText, slices }) =>
@@ -1113,7 +1188,12 @@ export const standaloneApi = {
             pcmRelPath,
             pitchThresholdHz: threshold,
           })
-          return transcribeAnalyzedIslands(audioAnalysis)
+          muteNative = true
+          try {
+            return await transcribeAnalyzedIslands(audioAnalysis)
+          } finally {
+            muteNative = false
+          }
         }
 
         if (effMode === 'ocr_only' || effMode === 'auto_ocr') {
@@ -1151,6 +1231,29 @@ export const standaloneApi = {
           // Chữ phụ đề chỉ là phần phụ: quá giờ thì lấy phần đã quét, không bắt người dùng đợi
           const ocrBudgetMs = Math.round(Math.min(90, Math.max(30, (proj.duration || 60) * 0.4))) * 1000
           const ocrStarted = Date.now()
+          // Quét chỗ có tiếng nói trước, còn giờ thì quét nốt khoảng trống: câu nói nhỏ dưới nhạc bộ dò giọng hay bỏ qua
+          // (khoảng ngắn hơn 2,7 giây thì lượt đầu đã quét luôn: xem coalesceSpeechWindowsUs)
+          const scanCaptions = async () => {
+            const first = await runNativeOcr(speechHints, ocrBudgetMs)
+            const gaps = []
+            let cursor = 0
+            for (const h of [...speechHints, { start: proj.duration || 0, end: 0 }]) {
+              if (h.start - cursor > 2.7) gaps.push({ start: cursor, end: h.start })
+              cursor = Math.max(cursor, h.end)
+            }
+            const left = ocrBudgetMs - (Date.now() - ocrStarted)
+            if (!first.length || !gaps.length || left < 5000) return first
+            const more = await runNativeOcr(gaps, left).catch(() => [])
+            const fresh = more.filter(
+              (m) =>
+                !first.some(
+                  (f) =>
+                    Math.min(f.end, m.end) - Math.max(f.start, m.start) > 0.3 * (m.end - m.start) ||
+                    (bareText(f.source_text) === bareText(m.source_text) && m.start < f.end + 0.6 && m.end > f.start - 0.6)
+                )
+            )
+            return [...first, ...fresh].sort((x, y) => x.start - y.start)
+          }
           muteNative = true
           let [audioSegs, ocrSegsRaw] = await Promise.all([
             transcribeAnalyzedIslands(audioAnalysis)
@@ -1162,7 +1265,7 @@ export const standaloneApi = {
                 muteNative = false
                 sttDone = true
               }),
-            speechHints.length > 0 ? runNativeOcr(speechHints, ocrBudgetMs).catch(() => []) : Promise.resolve([]),
+            speechHints.length > 0 ? scanCaptions().catch(() => []) : Promise.resolve([]),
           ])
           const ocrHitCap = Date.now() - ocrStarted >= ocrBudgetMs - 1000
           // Nghe không ra gì hoặc còn thiếu đoạn ở video dài mà OCR bị chạm trần -> quét lại phụ đề cả video
@@ -1267,7 +1370,7 @@ export const standaloneApi = {
     fresh.segments = fresh.segments.map((s, idx) => {
       if (idSet && !idSet.has(s.id)) return s
       let txt = s.vi_text || ''
-      if (tgt === 'vi') txt = polishViLineMobile(txt, eff, true)
+      if (tgt === 'vi') txt = polishViLineMobile(txt, eff, true, s.source_text)
       const nxt = idx + 1 < fresh.segments.length ? fresh.segments[idx + 1] : null
       const bgt = computeSegmentBudget(s, nxt, tgt)
       txt = tightenForBudgetMobile(txt, bgt.max, tgt)

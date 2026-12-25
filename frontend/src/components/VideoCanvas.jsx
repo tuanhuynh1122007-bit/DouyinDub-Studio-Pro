@@ -20,7 +20,7 @@ import {
 import { api, mediaUrls } from '../api/client'
 import { createLiveAudioController } from '../utils/liveAudioGraph'
 import { computeSubtitleOverlayLayout } from '../utils/subtitleLayout'
-import { findActiveSegmentId } from '../utils/projectWorkflow'
+import { findActiveSegmentId, mergeIntervals } from '../utils/projectWorkflow'
 
 function formatClock(sec) {
   const s = Math.max(0, Number(sec) || 0)
@@ -34,6 +34,18 @@ export function clampSeekTime(baseTime, deltaSec, duration) {
   const maxDur = Math.max(0.1, Number(duration) || 0.1)
   const next = (Number(baseTime) || 0) + (Number(deltaSec) || 0)
   return Math.max(0, Math.min(maxDur, Number(next.toFixed(3))))
+}
+
+function readDecodedVideoFrames(v) {
+  if (!v) return null
+  if (typeof v.getVideoPlaybackQuality === 'function') {
+    const q = v.getVideoPlaybackQuality()
+    if (q && typeof q.totalVideoFrames === 'number') return q.totalVideoFrames
+  }
+  if (typeof v.webkitDecodedFrameCount === 'number') {
+    return v.webkitDecodedFrameCount
+  }
+  return null
 }
 
 const HANDLES = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
@@ -60,6 +72,8 @@ function handleCursor(h) {
 export default function VideoCanvas({
   project,
   mediaVersion,
+  isVisible = true,
+  onProjectUpdated,
   selectedBoxId,
   onSelectBox,
   onUpdateBlurBox,
@@ -85,6 +99,17 @@ export default function VideoCanvas({
   const [dragOverUpload, setDragOverUpload] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
   const [isPlaying, setIsPlaying] = useState(false)
+  const [playbackError, setPlaybackError] = useState('')
+  const [compatSyncMsg, setCompatSyncMsg] = useState('')
+  const [sourceNonce, setSourceNonce] = useState(1)
+  const [videoResetKey, setVideoResetKey] = useState(0)
+  const recoverAttemptRef = useRef(false)
+  const frozenHealStepRef = useRef(0)
+  const pendingAutoResumeRef = useRef(null)
+  const compatBusyRef = useRef(false)
+  // Trạng thái mới nhất cho việc chạy nền kéo dài hàng phút (chuyển mã H.264)
+  const viewRef = useRef({})
+  viewRef.current = { projectId: project?.id, previewMode, isVisible }
 
   // Fullscreen, Screen Rotation & Double-Tap ±10s Seek State
   const [isFullscreen, setIsFullscreen] = useState(false)
@@ -139,6 +164,12 @@ export default function VideoCanvas({
   useEffect(() => {
     setCurrentTime(0)
     setIsPlaying(false)
+    setPlaybackError('')
+    setCompatSyncMsg('')
+    recoverAttemptRef.current = false
+    frozenHealStepRef.current = 0
+    pendingAutoResumeRef.current = null
+    compatBusyRef.current = false
     videoRef.current?.pause()
     dubAudioRef.current?.pause()
   }, [project?.id])
@@ -355,7 +386,7 @@ export default function VideoCanvas({
     }
   }, [project?.id, previewMode, canvasExpanded, isFullscreen, fullscreenOrientation, viewRotationDeg])
 
-  // Adaptive playback clock: instant (0ms) update on subtitle boundary, ~15fps smooth clock tick in-between (saves ~85% mobile CPU/GPU)
+  // Adaptive playback clock: instant (0ms) update on subtitle boundary, ~10fps clock tick in-between (zero lag on 5,000+ lines)
   useEffect(() => {
     if (!isPlaying) return
     let rafId = 0
@@ -366,7 +397,7 @@ export default function VideoCanvas({
       if (v && !v.paused) {
         const t = v.currentTime
         const segId = findActiveSegmentId(project?.segments, t)
-        if (segId !== lastSegId || now - lastEmitMs >= 66) {
+        if (segId !== lastSegId || now - lastEmitMs >= 110) {
           lastSegId = segId
           lastEmitMs = now
           setCurrentTime(t)
@@ -395,37 +426,252 @@ export default function VideoCanvas({
   }, [containerSize.width, containerSize.height, isFullscreen, project?.width, project?.height, viewRotationDeg])
 
   const ensureAudioGraph = useCallback(() => {
+    // Chỉ móc Web Audio khi thực sự có track lồng tiếng để nghe trộn (Live Mix / boost > 100%).
+    // Trên Android APK, luôn giữ <video> chạy trên pipeline phần cứng gốc (dùng videoEl.volume cho Auto-Ducking)
+    // để WebView AudioContext không bao giờ chiếm hay làm treo bộ giải mã hình ảnh.
+    if (!hasDubPreview && previewMode === 'live') return
     audioCtrlRef.current?.ensureConnected({
-      videoEl: videoRef.current,
+      videoEl: api.isStandalone ? null : videoRef.current,
       dubAudioEl: dubAudioRef.current,
       previewMode,
     })
-  }, [previewMode])
+  }, [hasDubPreview, previewMode])
 
-  // Active segment at exact currentTime
+  const wakeVideoDecoder = useCallback(() => {
+    const v = videoRef.current
+    if (!v || !v.paused || compatBusyRef.current) return
+    if (v.error || v.readyState === 0 || (v.readyState >= 1 && v.videoWidth === 0)) {
+      pendingAutoResumeRef.current = null
+      setSourceNonce((n) => n + 1)
+      setVideoResetKey((k) => k + 1)
+    } else if (v.readyState >= 1) {
+      try {
+        v.preload = 'auto'
+      } catch {
+        // ignore
+      }
+    }
+  }, [])
+
+  // Pause cleanly when switching to another mobile tab; wake hardware video surface on return
+  useEffect(() => {
+    if (!isVisible) {
+      if (videoRef.current && !videoRef.current.paused) {
+        videoRef.current.pause()
+      }
+      dubAudioRef.current?.pause()
+      setIsPlaying(false)
+      return
+    }
+    wakeVideoDecoder()
+  }, [isVisible, wakeVideoDecoder])
+
+  // Real-time Watchdog against "chỉ chạy mỗi chữ" (audio/clock & subtitles advancing while 0 video frames decode/render)
+  useEffect(() => {
+    if (!isPlaying || !project?.id || previewMode !== 'live') return
+    const v = videoRef.current
+    if (!v) return
+
+    let cancelled = false
+    let timer = 0
+    let baseTime = 0
+    let baseFrames = null
+    let rVfcCount = 0
+    let rVfcId = 0
+    const hasRvfc = typeof v.requestVideoFrameCallback === 'function'
+    const onFramePresented = () => {
+      if (cancelled) return
+      rVfcCount++
+      if (rVfcCount >= 3) {
+        frozenHealStepRef.current = 0
+      }
+      if (rVfcCount < 4 && hasRvfc) {
+        try {
+          rVfcId = v.requestVideoFrameCallback(onFramePresented)
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const cancelFrameCallback = () => {
+      if (!hasRvfc || !rVfcId || typeof v.cancelVideoFrameCallback !== 'function') return
+      try {
+        v.cancelVideoFrameCallback(rVfcId)
+      } catch {
+        // ignore
+      }
+    }
+
+    const check = async () => {
+      if (cancelled || compatBusyRef.current) return
+      const curV = videoRef.current
+      if (!curV || curV.paused || curV.ended || curV.seeking) return
+
+      const curTime = curV.currentTime || 0
+      const timeAdvanced = curTime - baseTime
+      const curFrames = readDecodedVideoFrames(curV)
+      const framesDelta =
+        curFrames !== null && baseFrames !== null ? curFrames - baseFrames : null
+
+      if ((framesDelta !== null && framesDelta >= 3) || rVfcCount >= 3) {
+        frozenHealStepRef.current = 0
+        return
+      }
+
+      const noVideoTrack = curV.readyState >= 1 && curV.videoWidth === 0
+      const zeroFramesWhileClockRuns =
+        timeAdvanced >= 0.25 &&
+        (noVideoTrack ||
+          (hasRvfc
+            ? rVfcCount === 0 && (framesDelta === null || framesDelta <= 0)
+            : framesDelta !== null && framesDelta <= 0))
+      const stalledPipeline = timeAdvanced < 0.02 && curV.readyState < 3
+
+      if (!zeroFramesWhileClockRuns && !stalledPipeline) return
+
+      // Chỉ là đang chờ nạp dữ liệu (máy/ổ đĩa chậm): canh tiếp, không chuyển mã cả video
+      if (!zeroFramesWhileClockRuns && frozenHealStepRef.current > 0) {
+        timer = setTimeout(check, 850)
+        return
+      }
+
+      const resumeAt = curTime > 0.05 ? curTime : baseTime
+
+      // Tier 1 (<0.25s): Hard-remount <video> DOM node & fresh stream URL to recreate evicted MediaCodecVideoDecoder surface
+      if (frozenHealStepRef.current === 0 && !noVideoTrack) {
+        frozenHealStepRef.current = 1
+        curV.pause()
+        dubAudioRef.current?.pause()
+        pendingAutoResumeRef.current = resumeAt
+        setSourceNonce((n) => n + 1)
+        setVideoResetKey((k) => k + 1)
+        return
+      }
+
+      // Tier 2: Source video uses unsupported WebView codec (e.g. ByteVC1 hev1 / 10-bit HEVC / 4K profile) -> Hardware H.264 sync
+      if (frozenHealStepRef.current <= 1 && typeof api.ensurePlayableVideo === 'function') {
+        frozenHealStepRef.current = 2
+        compatBusyRef.current = true
+        // setIsPlaying(false) bên dưới dọn effect này ngay, nên phần sau chỉ được dựa vào dự án đang mở
+        const pid = project.id
+        const stillOpen = () => viewRef.current.projectId === pid
+        curV.pause()
+        dubAudioRef.current?.pause()
+        setIsPlaying(false)
+        setCompatSyncMsg('Đang đồng bộ chuẩn hình H.264 tương thích cho máy...')
+        try {
+          const res = await api.ensurePlayableVideo(pid, {
+            force: true,
+            onProgress: (pct, msg) => {
+              if (stillOpen()) {
+                setCompatSyncMsg(msg || `Đang đồng bộ chuẩn hình H.264 (${pct}%)...`)
+              }
+            },
+          })
+          if (!stillOpen()) return
+          // Chỉ ghép đường dẫn bản phát được: người dùng có thể vừa sửa phụ đề trong lúc chờ
+          if (res?.playable) {
+            onProjectUpdated?.((p) =>
+              p?.id === pid ? { ...p, _native_paths: { ...(p._native_paths || {}), playable: res.playable } } : p
+            )
+          }
+          setCompatSyncMsg('')
+          setSourceNonce((n) => n + 1)
+          if (viewRef.current.previewMode === 'live') {
+            pendingAutoResumeRef.current = resumeAt
+            setVideoResetKey((k) => k + 1)
+          }
+        } catch (err) {
+          if (stillOpen()) {
+            setCompatSyncMsg('')
+            setPlaybackError(
+              `Không giải mã được luồng hình của video này (${err?.message || 'codec'}). Hãy bấm "Tải lại" hoặc dùng file MP4 H.264.`
+            )
+          }
+        } finally {
+          if (stillOpen()) compatBusyRef.current = false
+        }
+      }
+    }
+
+    // Trình duyệt ngừng vẽ hình khi tab bị ẩn/thu nhỏ trong lúc tiếng vẫn chạy: đó không phải lỗi hình.
+    // Mỗi lần ẩn/hiện thì đo lại từ đầu.
+    const arm = () => {
+      clearTimeout(timer)
+      cancelFrameCallback()
+      if (document.hidden) return
+      baseTime = v.currentTime || 0
+      baseFrames = readDecodedVideoFrames(v)
+      rVfcCount = 0
+      if (hasRvfc) {
+        try {
+          rVfcId = v.requestVideoFrameCallback(onFramePresented)
+        } catch {
+          // ignore
+        }
+      }
+      timer = setTimeout(check, 850)
+    }
+    arm()
+    document.addEventListener('visibilitychange', arm)
+
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+      cancelFrameCallback()
+      document.removeEventListener('visibilitychange', arm)
+    }
+  }, [isPlaying, project?.id, videoResetKey, previewMode, hasDubPreview, onProjectUpdated])
+
+  // Pre-index segments by ID once per edit (O(1) lookup instead of scanning 5,000+ items 15x/sec)
+  const segmentById = useMemo(() => {
+    const map = new Map()
+    for (const s of project?.segments || []) {
+      map.set(s.id, s)
+    }
+    return map
+  }, [project?.segments])
+
+  // Active segment at exact currentTime (O(log n) binary search + O(1) Map lookup)
   const activeSegmentId = useMemo(
     () => findActiveSegmentId(project?.segments, currentTime),
     [project?.segments, currentTime]
   )
 
   const activeSegment = useMemo(() => {
-    if (!activeSegmentId || !project?.segments?.length) return null
-    return project.segments.find((s) => s.id === activeSegmentId) || null
-  }, [project?.segments, activeSegmentId])
+    if (!activeSegmentId) return null
+    return segmentById.get(activeSegmentId) || null
+  }, [segmentById, activeSegmentId])
 
   useEffect(() => {
     onActiveSegmentChange?.(activeSegmentId)
   }, [activeSegmentId, onActiveSegmentChange])
 
-  // Is dub currently speaking (for live auto-ducking)?
+  // Pre-sort dub intervals once so auto-ducking check is fast O(log n) instead of scanning 5,000+ segments every frame
+  const dubIntervals = useMemo(() => {
+    if (!hasDubPreview || !project?.segments?.length) return []
+    const out = []
+    for (const s of project.segments) {
+      if (s.tts_file) {
+        out.push([s.start, Math.max(s.end, s.start + (s.tts_duration || 0))])
+      }
+    }
+    return mergeIntervals(out)
+  }, [project?.segments, hasDubPreview])
+
   const isDubSpeaking = useMemo(() => {
-    if (!project?.segments?.length || !hasDubPreview) return false
-    return project.segments.some((s) => {
-      if (!s.tts_file) return false
-      const speakEnd = Math.max(s.end, s.start + (s.tts_duration || 0))
-      return currentTime >= s.start && currentTime <= speakEnd
-    })
-  }, [project?.segments, hasDubPreview, currentTime])
+    if (!dubIntervals.length) return false
+    let lo = 0
+    let hi = dubIntervals.length - 1
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1
+      const [st, en] = dubIntervals[mid]
+      if (currentTime < st) hi = mid - 1
+      else if (currentTime > en) lo = mid + 1
+      else return true
+    }
+    return false
+  }, [dubIntervals, currentTime])
 
   // Reconnect Web Audio graph cleanly when media elements mount/unmount (e.g. dub_preview generated)
   useEffect(() => {
@@ -437,7 +683,7 @@ export default function VideoCanvas({
       })
       return
     }
-    if (isPlaying) {
+    if (isPlaying && hasDubPreview) {
       ensureAudioGraph()
     }
   }, [project, hasDubPreview, previewMode, isPlaying, ensureAudioGraph])
@@ -453,6 +699,60 @@ export default function VideoCanvas({
     })
   }, [project?.audio_mix, isDubSpeaking, previewMode, hasDubPreview, project?.id])
 
+  const recoverAndPlayVideo = useCallback(
+    (v, resumeTime = null) => {
+      const targetTime =
+        typeof resumeTime === 'number' && Number.isFinite(resumeTime)
+          ? resumeTime
+          : v.currentTime || 0
+      try {
+        v.load()
+      } catch {
+        setIsPlaying(false)
+        setPlaybackError('Không tải lại được video. Hãy thử mở lại dự án.')
+        return
+      }
+      const cleanup = () => {
+        v.removeEventListener('loadeddata', onReady)
+        v.removeEventListener('canplay', onReady)
+        v.removeEventListener('error', onFail)
+      }
+      const onFail = () => {
+        cleanup()
+        const code = v.error?.code || 0
+        setIsPlaying(false)
+        setPlaybackError(`Không tải lại được video (mã ${code || 'decode'}). Hãy thử mở lại dự án.`)
+      }
+      const onReady = () => {
+        cleanup()
+        if (targetTime > 0.05) {
+          try {
+            v.currentTime = Math.min(targetTime, Math.max(0, (v.duration || targetTime) - 0.05))
+          } catch {
+            // ignore seek error before duration settles
+          }
+        }
+        v.play()
+          .then(() => {
+            setPlaybackError('')
+            setIsPlaying(true)
+            if (previewMode === 'live' && hasDubPreview && dubAudioRef.current) {
+              dubAudioRef.current.currentTime = v.currentTime
+              dubAudioRef.current.play().catch(() => {})
+            }
+          })
+          .catch(() => {
+            setIsPlaying(false)
+            setPlaybackError('Thiết bị không phát được video lúc này. Hãy đóng bớt app hoặc mở lại dự án.')
+          })
+      }
+      v.addEventListener('loadeddata', onReady, { once: true })
+      v.addEventListener('canplay', onReady, { once: true })
+      v.addEventListener('error', onFail, { once: true })
+    },
+    [hasDubPreview, previewMode]
+  )
+
   const togglePlay = useCallback(() => {
     const v = videoRef.current
     if (!v) return
@@ -465,20 +765,37 @@ export default function VideoCanvas({
       dubAudioEl: dubAudioRef.current,
     })
     if (v.paused) {
-      v.play().catch(() => {})
-      if (previewMode === 'live' && hasDubPreview && dubAudioRef.current) {
-        if (Math.abs(dubAudioRef.current.currentTime - v.currentTime) > 0.12) {
-          dubAudioRef.current.currentTime = v.currentTime
-        }
-        dubAudioRef.current.play().catch(() => {})
+      if (v.error || v.readyState === 0) {
+        recoverAndPlayVideo(v, currentTime)
+        return
       }
-      setIsPlaying(true)
+      v.play()
+        .then(() => {
+          setPlaybackError('')
+          recoverAttemptRef.current = false
+          setIsPlaying(true)
+          if (previewMode === 'live' && hasDubPreview && dubAudioRef.current) {
+            if (Math.abs(dubAudioRef.current.currentTime - v.currentTime) > 0.12) {
+              dubAudioRef.current.currentTime = v.currentTime
+            }
+            dubAudioRef.current.play().catch(() => {})
+          }
+        })
+        .catch(() => {
+          if (!recoverAttemptRef.current) {
+            recoverAttemptRef.current = true
+            recoverAndPlayVideo(v, currentTime)
+          } else {
+            setIsPlaying(false)
+            setPlaybackError('Không phát được video. Hãy bấm "Tải lại" hoặc mở lại dự án.')
+          }
+        })
     } else {
       v.pause()
       dubAudioRef.current?.pause()
       setIsPlaying(false)
     }
-  }, [ensureAudioGraph, hasDubPreview, isDubSpeaking, previewMode, project?.audio_mix])
+  }, [currentTime, ensureAudioGraph, hasDubPreview, isDubSpeaking, previewMode, project?.audio_mix, recoverAndPlayVideo])
 
   const seekByDelta = useCallback(
     (deltaSec, explicitSide = null) => {
@@ -545,6 +862,11 @@ export default function VideoCanvas({
       const v = videoRef.current
       if (!v) return
       ensureAudioGraph()
+      if (v.error || v.readyState === 0) {
+        setCurrentTime(startSec)
+        recoverAndPlayVideo(v, startSec)
+        return
+      }
       v.currentTime = startSec
       if (dubAudioRef.current) {
         dubAudioRef.current.currentTime = startSec
@@ -557,22 +879,34 @@ export default function VideoCanvas({
         videoEl: v,
         dubAudioEl: dubAudioRef.current,
       })
-      v.play().catch(() => {})
-      if (previewMode === 'live' && hasDubPreview && dubAudioRef.current) {
-        dubAudioRef.current.play().catch(() => {})
-      }
-      setIsPlaying(true)
+      v.play()
+        .then(() => {
+          setPlaybackError('')
+          setIsPlaying(true)
+          if (previewMode === 'live' && hasDubPreview && dubAudioRef.current) {
+            dubAudioRef.current.play().catch(() => {})
+          }
+        })
+        .catch(() => {
+          if (!recoverAttemptRef.current) {
+            recoverAttemptRef.current = true
+            recoverAndPlayVideo(v, startSec)
+          } else {
+            setIsPlaying(false)
+            setPlaybackError('Không phát được đoạn video này. Hãy bấm "Tải lại".')
+          }
+        })
     },
-    [ensureAudioGraph, hasDubPreview, isDubSpeaking, previewMode, project?.audio_mix]
+    [ensureAudioGraph, hasDubPreview, isDubSpeaking, previewMode, project?.audio_mix, recoverAndPlayVideo]
   )
 
   useEffect(() => {
     if (!playerApiRef) return
-    playerApiRef.current = { togglePlay, seekAndPlay, seekByDelta, toggleFullscreen }
+    playerApiRef.current = { togglePlay, seekAndPlay, seekByDelta, toggleFullscreen, wakeVideoDecoder }
     return () => {
       playerApiRef.current = null
     }
-  }, [playerApiRef, togglePlay, seekAndPlay, seekByDelta, toggleFullscreen])
+  }, [playerApiRef, togglePlay, seekAndPlay, seekByDelta, toggleFullscreen, wakeVideoDecoder])
 
   const handleVideoPlay = () => {
     ensureAudioGraph()
@@ -668,7 +1002,7 @@ export default function VideoCanvas({
     ts.singleTapTimer = setTimeout(() => {
       ts.singleTapTimer = null
       togglePlay()
-    }, 235)
+    }, 170)
   }
 
   useEffect(() => {
@@ -807,7 +1141,7 @@ export default function VideoCanvas({
   const videoSrc =
     previewMode === 'output' && hasOutput
       ? mediaUrls.outputVideo(project.id, false, mediaVersion)
-      : mediaUrls.sourceVideo(project.id, mediaVersion)
+      : mediaUrls.sourceVideo(project.id, sourceNonce)
 
   const scaleFactor = stageSize.height / Math.max(1, project.height || 1920)
   const subStyle = project.subtitle_style || {}
@@ -981,18 +1315,101 @@ export default function VideoCanvas({
           }}
         >
           <video
+            key={`${project.id}_${videoResetKey}`}
             ref={videoRef}
-            src={videoSrc}
+            src={videoSrc || undefined}
+            preload="metadata"
             playsInline
+            webkit-playsinline="true"
+            style={{ transform: 'translateZ(0)', WebkitTransform: 'translateZ(0)' }}
             onPlay={handleVideoPlay}
             onPause={handleVideoPause}
+            onLoadedMetadata={(e) => {
+              if (isVisible) {
+                try {
+                  e.currentTarget.preload = 'auto'
+                } catch {
+                  // ignore
+                }
+              }
+            }}
+            onLoadedData={(e) => {
+              setPlaybackError('')
+              recoverAttemptRef.current = false
+              const resumeAt = pendingAutoResumeRef.current
+              if (resumeAt !== null) {
+                pendingAutoResumeRef.current = null
+                const v = e.currentTarget
+                if (resumeAt > 0.05) {
+                  try {
+                    v.currentTime = Math.min(resumeAt, Math.max(0, (v.duration || resumeAt) - 0.05))
+                  } catch {
+                    // ignore seek before duration settles
+                  }
+                }
+                if (!isVisible) return
+                ensureAudioGraph()
+                audioCtrlRef.current?.applyMix({
+                  mix: project?.audio_mix,
+                  isDubSpeaking,
+                  previewMode,
+                  videoEl: v,
+                  dubAudioEl: dubAudioRef.current,
+                })
+                v.play()
+                  .then(() => {
+                    setIsPlaying(true)
+                    if (previewMode === 'live' && hasDubPreview && dubAudioRef.current) {
+                      dubAudioRef.current.currentTime = v.currentTime
+                      dubAudioRef.current.play().catch(() => {})
+                    }
+                  })
+                  .catch(() => {
+                    setIsPlaying(false)
+                  })
+              }
+            }}
+            onError={() => {
+              if (!videoSrc) return
+              const v = videoRef.current
+              const code = v?.error?.code || 0
+              setIsPlaying(false)
+              dubAudioRef.current?.pause()
+              if (v && !recoverAttemptRef.current) {
+                recoverAttemptRef.current = true
+                const t = v.currentTime || currentTime || 0
+                const onRecovered = () => {
+                  v.removeEventListener('loadeddata', onRecovered)
+                  setPlaybackError('')
+                  if (t > 0.05) {
+                    try {
+                      v.currentTime = Math.min(t, Math.max(0, (v.duration || t) - 0.05))
+                    } catch {
+                      // ignore seek before ready
+                    }
+                  }
+                }
+                v.addEventListener('loadeddata', onRecovered, { once: true })
+                try {
+                  v.load()
+                } catch {
+                  v.removeEventListener('loadeddata', onRecovered)
+                  setPlaybackError(`Không nạp được video (mã ${code}). Hãy bấm "Tải lại".`)
+                }
+                return
+              }
+              setPlaybackError(`Không nạp được video (mã ${code || 'decode'}). Hãy bấm "Tải lại".`)
+            }}
             onEnded={() => {
               setIsPlaying(false)
               dubAudioRef.current?.pause()
             }}
             onTimeUpdate={(e) => {
               const t = e.currentTarget.currentTime
-              setCurrentTime(t)
+              // Khi đang phát, vòng rAF đã cập nhật mượt — chỉ cập nhật ở đây lúc tạm dừng/tua
+              if (e.currentTarget.paused) {
+                setCurrentTime(t)
+              }
               if (
                 previewMode === 'live' &&
                 hasDubPreview &&
@@ -1005,12 +1422,13 @@ export default function VideoCanvas({
                 }
               }
             }}
-            className="h-full w-full cursor-pointer object-contain"
+            className="block h-full w-full cursor-pointer bg-black object-contain"
           />
 
           {hasDubPreview && (
             <audio
               ref={dubAudioRef}
+              crossOrigin="anonymous" // trên APK tiếng đến từ http://127.0.0.1 (khác origin): thiếu CORS thì Web Audio phát ra câm
               src={mediaUrls.dubPreview(project.id, mediaVersion)}
               preload="auto"
               className="hidden"
@@ -1023,10 +1441,13 @@ export default function VideoCanvas({
               if (!box.enabled) return null
               const isSel = box.id === selectedBoxId
               const resScale = Math.min(project.width || 1080, project.height || 1920) / 720
-              const blurPx = Math.max(
+              // Android WebView thực hiện readback phần mềm nếu blur() quá lớn trực tiếp trên <video>,
+              // gây giật/đơ cảm ứng nặng. Giới hạn bán kính blur live nhẹ trên APK (file MP4 xuất ra vẫn mờ chuẩn gốc!).
+              const rawBlurPx = Math.max(
                 1.5,
                 Number(((box.strength || 20) * 0.65 * resScale * scaleFactor).toFixed(1))
               )
+              const blurPx = api.isStandalone ? Math.min(4, rawBlurPx) : rawBlurPx
               const boxStyle = {
                 left: `${box.x * 100}%`,
                 top: `${box.y * 100}%`,
@@ -1034,12 +1455,20 @@ export default function VideoCanvas({
                 height: `${box.h * 100}%`,
               }
               if (box.mode === 'boxblur') {
-                boxStyle.backdropFilter = `blur(${blurPx}px)`
-                boxStyle.WebkitBackdropFilter = `blur(${blurPx}px)`
+                if (api.isStandalone && isPlaying) {
+                  boxStyle.backgroundColor = 'rgba(15, 23, 42, 0.72)'
+                } else {
+                  boxStyle.backdropFilter = `blur(${blurPx}px)`
+                  boxStyle.WebkitBackdropFilter = `blur(${blurPx}px)`
+                }
               } else if (box.mode === 'frosted_dark') {
-                boxStyle.backdropFilter = `blur(${blurPx}px)`
-                boxStyle.WebkitBackdropFilter = `blur(${blurPx}px)`
-                boxStyle.backgroundColor = `rgba(0, 0, 0, ${box.opacity ?? 0.55})`
+                if (api.isStandalone && isPlaying) {
+                  boxStyle.backgroundColor = `rgba(0, 0, 0, ${Math.min(0.85, (box.opacity ?? 0.55) + 0.18)})`
+                } else {
+                  boxStyle.backdropFilter = `blur(${blurPx}px)`
+                  boxStyle.WebkitBackdropFilter = `blur(${blurPx}px)`
+                  boxStyle.backgroundColor = `rgba(0, 0, 0, ${box.opacity ?? 0.55})`
+                }
               } else {
                 boxStyle.backgroundColor = box.color || '#000000'
                 boxStyle.opacity = box.opacity ?? 0.85
@@ -1157,7 +1586,9 @@ export default function VideoCanvas({
                   backgroundColor: subStyle.bg_box
                     ? `rgba(0,0,0,${subStyle.bg_opacity ?? 0.55})`
                     : 'transparent',
-                  textShadow: `0 0 ${scaledOutline * 2}px ${subStyle.outline_color || '#000'}, 1px 1px 0 ${subStyle.outline_color || '#000'}, -1px -1px 0 ${subStyle.outline_color || '#000'}`,
+                  textShadow: api.isStandalone
+                    ? `1px 1px 0 ${subStyle.outline_color || '#000'}, -1px -1px 0 ${subStyle.outline_color || '#000'}`
+                    : `0 0 ${scaledOutline * 2}px ${subStyle.outline_color || '#000'}, 1px 1px 0 ${subStyle.outline_color || '#000'}, -1px -1px 0 ${subStyle.outline_color || '#000'}`,
                 }}
               >
                 {displaySubText}
@@ -1165,6 +1596,41 @@ export default function VideoCanvas({
             </div>
           )}
         </div>
+
+        {/* Hardware H.264 Compatibility Sync Progress Banner */}
+        {compatSyncMsg && (
+          <div
+            data-no-stage-tap="true"
+            className="absolute inset-x-3 top-3 z-40 flex items-center gap-2.5 rounded-xl border border-indigo-400/50 bg-slate-950/92 px-3.5 py-2.5 text-xs font-semibold text-indigo-100 shadow-2xl"
+          >
+            <span className="h-2.5 w-2.5 shrink-0 animate-ping rounded-full bg-indigo-400" />
+            <span className="min-w-0 leading-snug">{compatSyncMsg}</span>
+          </div>
+        )}
+
+        {/* Playback Error Recovery Banner */}
+        {playbackError && (
+          <div
+            data-no-stage-tap="true"
+            className="absolute inset-x-3 bottom-3 z-40 flex items-center justify-between gap-2 rounded-xl border border-rose-500/50 bg-slate-950/92 px-3 py-2 text-xs text-rose-100 shadow-2xl backdrop-blur-md"
+          >
+            <span className="min-w-0 leading-snug">{playbackError}</span>
+            <button
+              type="button"
+              onClick={() => {
+                recoverAttemptRef.current = false
+                frozenHealStepRef.current = 0
+                setPlaybackError('')
+                pendingAutoResumeRef.current = currentTime
+                setSourceNonce((n) => n + 1)
+                setVideoResetKey((k) => k + 1)
+              }}
+              className="shrink-0 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-500"
+            >
+              Tải lại
+            </button>
+          </div>
+        )}
 
         {/* Double-Tap ±10s Seek Ripple Feedback Overlay */}
         {seekFeedback && (

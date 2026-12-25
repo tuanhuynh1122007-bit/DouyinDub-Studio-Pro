@@ -1,5 +1,30 @@
+/** Sắp xếp và gộp các khoảng [đầu, cuối] chồng nhau để tìm nhị phân luôn đúng. */
+export function mergeIntervals(intervals) {
+  const out = []
+  for (const [start, end] of [...intervals].sort((a, b) => a[0] - b[0])) {
+    const last = out[out.length - 1]
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end)
+    else out.push([start, end])
+  }
+  return out
+}
+
 export function findActiveSegmentId(segments, currentTime) {
   if (!Array.isArray(segments) || segments.length === 0) return null
+  // Fast O(log n) binary search for sorted long-video segment lists (2,000-5,000 lines)
+  let lo = 0
+  let hi = segments.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    const s = segments[mid]
+    if (currentTime < s.start) {
+      hi = mid - 1
+    } else if (currentTime > s.end) {
+      lo = mid + 1
+    } else {
+      return s.id
+    }
+  }
   const found = segments.find((s) => currentTime >= s.start && currentTime <= s.end)
   return found ? found.id : null
 }

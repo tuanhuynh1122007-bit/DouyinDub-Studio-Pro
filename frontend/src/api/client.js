@@ -48,6 +48,8 @@ const desktopApi = {
 
   listProjects: () => request('/projects'),
   getProject: (id) => request(`/projects/${id}`),
+  ensurePlayableVideo: (id, { force = false } = {}) =>
+    request(`/projects/${id}/ensure-playable?force=${force ? 1 : 0}`, { method: 'POST' }),
   saveProject: (id, project) =>
     request(`/projects/${id}`, {
       method: 'PUT',

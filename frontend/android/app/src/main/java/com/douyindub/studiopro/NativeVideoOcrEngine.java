@@ -217,7 +217,7 @@ public final class NativeVideoOcrEngine {
                             MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
                     try {
                         format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
-                        format.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                        format.setInteger(MediaFormat.KEY_PRIORITY, 1);
                     } catch (Exception ignored) {}
 
                     codec = MediaCodec.createDecoderByType(mime);

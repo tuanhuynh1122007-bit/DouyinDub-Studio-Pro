@@ -101,7 +101,7 @@ def _compute_segment_budget(
         if next_seg is not None
         else 0.40
     )
-    rhythm_sec = round(slot_sec + min(0.30, gap_after), 2)
+    rhythm_sec = round(slot_sec + min(0.40, gap_after), 2)  # bằng khoảng lặng mà bước lồng tiếng được mượn
     tgt = (target_language or "vi").lower()
     if tgt == "en":
         ideal = max(1, round(slot_sec * 2.8))
@@ -301,7 +301,10 @@ def _build_llm_system_prompt(
         "Hãy viết câu thoại khẩu ngữ gọn đắt (mỗi dòng tối đa <= 14 từ để hiển thị vừa vặn 1–2 dòng, KHÔNG viết dài tràn màn hình), số âm tiết bám sát ideal và TUYỆT ĐỐI KHÔNG vượt quá max (câu ngắn < 0.9s chỉ dùng 2–4 từ dứt khoát).\n"
         "2. Văn phong tự nhiên như diễn viên lồng tiếng thật, TUYỆT ĐỐI tránh dịch máy móc từng chữ (KHÔNG dùng các cụm thô rườm rà như "
         "'Đó là về việc...', 'Tôi không thể chờ đợi', 'không mong đợi điều này', 'một chiếc điện thoại di động', "
-        "'một cách nhanh chóng', lặp thừa chữ 'của tôi/của ta' trong cùng một câu).\n"
+        "'một cách nhanh chóng', lặp thừa chữ 'của tôi/của ta' trong cùng một câu). "
+        "Đọc cả đoạn để biết ai đang nói với ai rồi mới dịch. Mỗi dòng phải là câu người Việt nói thật: trọn ý, thêm từ đệm (à, nhé, đấy, chứ, thôi) khi hợp, "
+        f"hỏi hay bảo người đối diện thì có gọi họ (vd 'Đổi máy mới à' nên là '{eff.second_person} đổi máy mới à?'), không cắt cụt thành mẩu chữ rời. "
+        "Giữ đúng ý phủ định, con số và tên riêng.\n"
         "3. Nhất quán xưng hô theo cấu hình sau (trừ khi ghi chú riêng từng dòng 'note' chỉ định khác):\n"
         f"{pronoun_lines}\n"
         "4. Nếu một câu bị ngắt qua nhiều dòng liên tiếp, phải dịch liền mạch ngữ pháp giữa các dòng mà vẫn khớp độ dài từng dòng.\n"

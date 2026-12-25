@@ -571,3 +571,318 @@ test('dubPlacements leaves out the old audio of lines that no longer have a dub'
   const segments = [{ id: 'a', start: 1, tts_file: 'tts/a.wav' }, { id: 'b', start: 2, tts_file: null }, { id: 'c', start: 3, tts_file: 'tts/c.wav' }]
   assert.deepEqual(dubPlacements(segments, { a: '/x/a.wav', b: '/x/b.wav' }), [{ path: '/x/a.wav', start: 1 }])
 })
+
+test('transcribeIslandsMobile packs long videos up to 56 clips / 120s audio per batch', async () => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js?batchcap=1')
+  const sizes = []
+  const durs = []
+  const islands = Array.from({ length: 240 }, (_, i) => ({ start: i * 3, end: i * 3 + 2.5 }))
+  await transcribeIslandsMobile({
+    islands,
+    settings: { gemini_api_key: 'k' },
+    nativeGeminiAudioBatch: async ({ slices }) => {
+      sizes.push(slices.length)
+      durs.push(slices.reduce((sum, s) => sum + (s.end - s.start), 0))
+      const out = slices.map((_, idx) => ({ idx, text: `line ${idx}` }))
+      return { status: 200, text: JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(out) }] } }] }) }
+    },
+  })
+  assert.ok(sizes.every((n) => n <= 56))
+  assert.ok(durs.every((d) => d <= 120.01))
+  assert.equal(sizes.reduce((a, b) => a + b, 0), 240)
+})
+
+test('transcribeIslandsMobile reports large tail losses (>30 clips) instead of launching whisper-tiny', async () => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js?capwhisper=1')
+  let loaded = false
+  let missing = 0
+  const islands = Array.from({ length: 240 }, (_, i) => ({ start: i * 2, end: i * 2 + 1 }))
+  const segs = await transcribeIslandsMobile({
+    islands,
+    settings: { gemini_api_key: 'k' },
+    loadFallbackPcm: async () => ((loaded = true), new Float32Array(16000)),
+    nativeGeminiAudioBatch: async ({ slices }) =>
+      slices[0].start === 0
+        ? { status: 200, text: JSON.stringify({ candidates: [{ content: { parts: [{ text: '[{"idx":0,"text":"你好"}]' }] } }] }) }
+        : { status: 403, text: 'denied' },
+    onMissing: (n) => (missing = n),
+  })
+  assert.equal(segs.length, 1)
+  assert.equal(loaded, false)
+  assert.equal(missing, 184)
+})
+
+test('transcribeIslandsMobile does not split batches on HTTP 429', async (t) => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js?nosplit429=1')
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const seenSizes = []
+  let settled = false
+  const islands = Array.from({ length: 40 }, (_, i) => ({ start: i, end: i + 1 }))
+  const run = transcribeIslandsMobile({
+    islands,
+    settings: { gemini_api_key: 'k' },
+    nativeGeminiAudioBatch: async ({ slices }) => {
+      seenSizes.push(slices.length)
+      return { status: 429, text: 'RESOURCE_EXHAUSTED PerDay' }
+    },
+  }).then(() => null, (e) => e).finally(() => (settled = true))
+  for (let i = 0; i < 60 && !settled; i++) {
+    for (let k = 0; k < 20; k++) await Promise.resolve()
+    t.mock.timers.tick(5000)
+  }
+  await run
+  assert.ok(seenSizes.length > 0)
+  assert.ok(seenSizes.every((n) => n === 10))
+})
+
+test('VideoCanvas avoids hijacking native video audio before dub exists and recovers on playback errors', async () => {
+  const src = srcFile('components/VideoCanvas.jsx')
+  assert.match(src, /if \(!hasDubPreview && previewMode === 'live'\) return/)
+  assert.match(src, /preload="metadata"/)
+  assert.match(src, /onError=\{\(\) =>/)
+  assert.match(src, /recoverAndPlayVideo/)
+  const { findActiveSegmentId } = await import('../src/utils/projectWorkflow.js')
+  const big = Array.from({ length: 3000 }, (_, i) => ({ id: `s${i}`, start: i * 1.2, end: i * 1.2 + 1.0 }))
+  assert.equal(findActiveSegmentId(big, 2400 * 1.2 + 0.5), 's2400')
+  assert.equal(findActiveSegmentId(big, 2400 * 1.2 + 1.1), null)
+})
+
+test('transcribeIslandsMobile recovery pass packs up to 48 clips and stops fast on daily quota', async (t) => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js?recfast=1')
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 2_000_000 })
+  const statuses = []
+  let recCalls = 0
+  let missing = 0
+  const islands = Array.from({ length: 240 }, (_, i) => ({ start: i * 2, end: i * 2 + 1 }))
+  let settled = false
+  const run = transcribeIslandsMobile({
+    islands,
+    settings: { gemini_api_key: 'k' },
+    nativeGeminiAudioBatch: async ({ slices }) => {
+      if (slices[0].start === 0) {
+        return { status: 200, text: JSON.stringify({ candidates: [{ content: { parts: [{ text: '[{"idx":0,"text":"はい"}]' }] } }] }) }
+      }
+      recCalls++
+      return { status: 429, text: 'RESOURCE_EXHAUSTED PerDay' }
+    },
+    onProgress: (p, m) => statuses.push(`${p}:${m}`),
+    onMissing: (n) => (missing = n),
+  }).finally(() => (settled = true))
+  for (let i = 0; i < 60 && !settled; i++) {
+    for (let k = 0; k < 20; k++) await Promise.resolve()
+    t.mock.timers.tick(5000)
+  }
+  const segs = await run
+  assert.equal(segs.length, 1)
+  assert.equal(missing, 184)
+  assert.equal(statuses.some((s) => s.startsWith('81:')), false, 'should skip recovery pass completely on PerDay quota')
+  assert.ok(recCalls <= 12, `expected no recovery retries beyond initial 4 batches x 3 models, got ${recCalls}`)
+})
+
+test('transcribeIslandsMobile scales 4 -> 6 work-stealing streams and overflows across sibling models in 0ms on HTTP 429', async () => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js?turboscale=1')
+  // 480 islands x 2.5s = 1200s -> 10 batches of 48 clips (120s each)
+  const islands = Array.from({ length: 480 }, (_, i) => ({ start: i * 3, end: i * 3 + 2.5 }))
+  let inFlight = 0
+  let peakInFlight = 0
+  const usedModels = new Set()
+
+  const t0 = Date.now()
+  const segs = await transcribeIslandsMobile({
+    islands,
+    settings: { gemini_api_key: 'k', gemini_model: 'gemini-3.5-flash-lite' },
+    nativeGeminiAudioBatch: async ({ modelId, slices }) => {
+      usedModels.add(modelId)
+      // Simulate first model hitting per-minute 429 on later batches while sibling flash model has quota:
+      // must fail over immediately in 0ms without sleeping!
+      if (modelId === 'gemini-3.5-flash-lite' && slices[0].start >= 900) {
+        return { status: 429, text: '{"error":{"details":[{"retryDelay":"25s"}]}}' }
+      }
+      inFlight++
+      peakInFlight = Math.max(peakInFlight, inFlight)
+      await new Promise((r) => setTimeout(r, 15))
+      inFlight--
+      const out = slices.map((_, idx) => ({ idx, text: `câu ${slices[idx].start}` }))
+      return { status: 200, text: JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(out) }] } }] }) }
+    },
+  })
+  const elapsedMs = Date.now() - t0
+  assert.equal(segs.length, 480)
+  assert.equal(peakInFlight, 6, `expected dynamic scale-up to 6 concurrent streams, got ${peakInFlight}`)
+  assert.ok(usedModels.has('gemini-3.5-flash'), 'expected instant failover to sibling gemini-3.5-flash bucket')
+  assert.ok(elapsedMs < 1500, `expected zero-sleep multi-model failover (<1.5s), took ${elapsedMs}ms`)
+})
+
+test('VideoCanvas and App prevent frozen-video-only-subtitles bug after translation', () => {
+  const vcSrc = srcFile('components/VideoCanvas.jsx')
+  const appSrc = srcFile('App.jsx')
+  const seSrc = srcFile('mobile/standaloneEngine.js')
+
+  // 1. Mobile player container must NEVER use display:none ('hidden') which suspends/destroys WebView video SurfaceLayer
+  assert.equal(
+    appSrc.includes("mobileTab === 'player' || playerFullscreen ? 'flex min-h-0 flex-1 flex-col' : 'hidden'"),
+    false,
+    'App.jsx must not hide VideoCanvas with display:none on mobile tab switches'
+  )
+  assert.match(appSrc, /wakeVideoDecoder/)
+
+  // 2. Standalone APK must keep <video> on native hardware audio/video pipeline and monitor decoded video frames
+  assert.match(vcSrc, /videoEl:\s*api\.isStandalone\s*\?\s*null\s*:\s*videoRef\.current/)
+  assert.match(vcSrc, /readDecodedVideoFrames/)
+  assert.match(vcSrc, /zeroFramesWhileClockRuns/)
+  assert.match(vcSrc, /ensurePlayableVideo/)
+  assert.match(vcSrc, /translateZ\(0\)/)
+
+  // 3. Standalone Douyin resolver prioritizes H.264 (info.play / play_addr_h264) over ByteVC1 hev1
+  assert.match(seSrc, /info\.play \|\| info\.hdplay/)
+  assert.match(seSrc, /ensurePlayableVideoNative/)
+})
+
+test('a bad Gemini key is reported even when audio clips can be read on the phone', async () => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js?badkeyclips=1')
+  let clipReads = 0
+  await assert.rejects(
+    transcribeIslandsMobile({
+      islands: Array.from({ length: 40 }, (_, i) => ({ start: i, end: i + 1 })),
+      settings: { gemini_api_key: 'sai' },
+      readWavBatch: async (c) => (clipReads++, c.map(() => '')),
+      nativeGeminiAudioBatch: async () => ({ status: 400, text: 'API_KEY_INVALID' }),
+    }),
+    /Khóa Gemini không dùng được/
+  )
+  assert.equal(clipReads, 0)
+})
+
+test('listening without a key reads a few clips at a time and falls back to the full audio', async () => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js?nokeychunks=1')
+  const RealWorker = globalThis.Worker
+  globalThis.Worker = class {
+    postMessage({ slice }) {
+      queueMicrotask(() => this.onmessage({ data: { text: `câu ${Math.round(slice[0] * 1000)}` } }))
+    }
+    terminate() {}
+  }
+  const islands = Array.from({ length: 40 }, (_, i) => ({ start: i, end: i + 1 }))
+  const wavOf = (i) => {
+    const buf = Buffer.alloc(44 + 32000)
+    buf.writeInt16LE(Math.round((i / 1000) * 32768), 44)
+    return buf.toString('base64')
+  }
+  try {
+    const sizes = []
+    const segs = await transcribeIslandsMobile({
+      islands,
+      settings: {},
+      readWavBatch: async (c) => (sizes.push(c.length), c.map((x) => wavOf(x.start))),
+    })
+    assert.deepEqual(sizes, [16, 16, 8])
+    assert.deepEqual(segs.map((s) => s.source_text), islands.map((x) => `câu ${x.start}`))
+
+    let loads = 0
+    const viaFull = await transcribeIslandsMobile({
+      islands,
+      settings: {},
+      readWavBatch: async () => {
+        throw new Error('hỏng')
+      },
+      loadFallbackPcm: async () => (loads++, new Float32Array(40 * 16000)),
+    })
+    assert.equal(viaFull.length, 40)
+    assert.equal(loads, 1)
+
+    // Không đọc được âm thanh thì phải báo lỗi, không trả về danh sách rỗng
+    await assert.rejects(transcribeIslandsMobile({ islands, settings: {} }), /Không đọc được âm thanh/)
+  } finally {
+    globalThis.Worker = RealWorker
+  }
+})
+
+test('mergeIntervals sorts and joins overlapping dub lines', async () => {
+  const { mergeIntervals } = await import('../src/utils/projectWorkflow.js')
+  const input = [[5, 6], [0, 4], [1, 2], [3, 4.5], [8, 9]]
+  assert.deepEqual(mergeIntervals(input), [[0, 4.5], [5, 6], [8, 9]])
+  assert.deepEqual(input[1], [0, 4])
+  assert.deepEqual(mergeIntervals([]), [])
+})
+
+test('media from the phone media server is loaded with CORS wherever pixels or samples are read', () => {
+  const vc = srcFile('components/VideoCanvas.jsx')
+  const dubAudio = vc.slice(vc.indexOf('ref={dubAudioRef}'), vc.indexOf('mediaUrls.dubPreview('))
+  assert.match(dubAudio, /crossOrigin="anonymous"/)
+  const engine = srcFile('mobile/standaloneEngine.js')
+  const probe = engine.slice(engine.indexOf('async function probeVideoAndCreateThumbnail'), engine.indexOf('toDataURL('))
+  assert.ok(probe.indexOf("video.crossOrigin = 'anonymous'") > 0)
+  assert.ok(probe.indexOf('video.crossOrigin') < probe.indexOf('video.src ='))
+})
+
+
+const lines = (prefix, rows) =>
+  rows.map(([start, end, source_text], i) => ({ id: `${prefix}${i}`, index: i + 1, start, end, source_text }))
+
+test('phone keeps every caption line when captions match the speech', async () => {
+  const { captionsFirst, captionsMatchSpeech, bareText } = await import('../src/mobile/mobileTranslator.js')
+  assert.equal(bareText('你好，Tôi！ 3'), '你好tôi3') // \W của JavaScript từng xóa sạch chữ Hán ở đây
+  const captions = lines('o', [
+    [0, 1, '你换新手机了'], [1, 2, '旧的卖转转了吗'], [2.2, 3.2, '我对比过了'], [3.2, 4.4, '他家价格真挺公道的'],
+    [6, 8, '五色灵果换灵片换火麟'], [9, 11.4, '这么快就熟悉了山海规则'], [15, 16, '夜露古粉'],
+  ])
+  const heard = lines('a', [
+    [0.1, 1.9, '你换新手机了旧的卖转转了吗'], [2.2, 3.1, '我对比过了，'], [3.2, 4.4, '他家价格真挺公道的，'],
+    [6.4, 7.9, 'What the fuck?'], [10.6, 11.3, '我吸了山海。'], [12.5, 13.5, '没有字幕的话'],
+  ])
+  assert.equal(captionsMatchSpeech(heard, captions), true)
+  const out = captionsFirst(heard, captions).sort((a, b) => a.start - b.start).map((s) => s.source_text)
+  assert.deepEqual(out.filter((t) => t !== '没有字幕的话'), captions.map((c) => c.source_text))
+  assert.ok(out.includes('没有字幕的话'))
+  const signs = heard.map((a) => ({ ...a, source_text: '照山楼药材铺' }))
+  assert.equal(captionsMatchSpeech(heard, signs), false)
+  const bilingual = captions.map((c) => ({ ...c, source_text: `${c.source_text} The weather is really nice today` }))
+  assert.equal(captionsMatchSpeech(heard, bilingual), false)
+})
+
+test('phone asks again alone when a clip carries its neighbours text', async () => {
+  const { transcribeIslandsMobile } = await import('../src/mobile/mobileTranslator.js?crowded=1')
+  const reply = (rows) => ({ status: 200, text: JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(rows) }] } }] }) })
+  const asked = []
+  const segs = await transcribeIslandsMobile({
+    islands: [{ start: 0, end: 1 }, { start: 1.2, end: 2 }, { start: 2.5, end: 4 }],
+    settings: { gemini_api_key: 'k' },
+    nativeGeminiAudioBatch: async ({ slices }) => {
+      asked.push(slices.length)
+      return slices.length === 1
+        ? reply([{ idx: 0, text: '几位' }])
+        : reply([{ idx: 0, text: '你好' }, { idx: 1, text: '我是本地的吧有趣情报自己送上门了' }, { idx: 2, text: '不是本地的吧' }])
+    },
+  })
+  assert.deepEqual(asked, [3, 1])
+  assert.deepEqual(segs.map((s) => s.source_text), ['你好', '几位', '不是本地的吧'])
+})
+
+test('phone friends style says tôi and cậu, and leaves fixed phrases alone', async () => {
+  const { applyPronounsMobile, resolveEffectivePronounsMobile } = await import('../src/mobile/mobileTranslator.js')
+  const { TRANSLATION_STYLE_PRESETS } = await import('../src/constants/translationStyles.js')
+  const eff = resolveEffectivePronounsMobile({ style: 'friends' }, 'Ngộ Không')
+  const preset = TRANSLATION_STYLE_PRESETS.find((p) => p.id === 'friends')
+  for (const k of ['first_person', 'first_plural', 'second_person', 'second_plural', 'third_male', 'third_female', 'person_noun']) {
+    assert.equal(preset[k], eff[k])
+  }
+  assert.equal(applyPronounsMobile('Ta biết rõ các ngươi muốn gì', eff), 'Tôi biết rõ các cậu muốn gì')
+  assert.equal(applyPronounsMobile('Bạn bè của cậu bé', eff), 'Bạn bè của cậu bé')
+  assert.equal(applyPronounsMobile('Ngươi thấy anh ấy chưa?', eff), 'Cậu thấy anh ta chưa?')
+})
+
+test('phone trusts the AI pronouns in automatic mode and enforces a chosen style', async () => {
+  const { translateSegmentsMobile } = await import('../src/mobile/mobileTranslator.js?pronounmode=1')
+  const run = (translationConfig) =>
+    translateSegmentsMobile({
+      segments: [{ id: 'a', index: 1, start: 0, end: 3, source_text: '你好吗' }],
+      translationConfig,
+      settings: { gemini_api_key: 'k' },
+      nativeHttp: async () => ({
+        status: 200,
+        text: JSON.stringify({ candidates: [{ content: { parts: [{ text: '[{"id":"a","vi_text":"Anh có khỏe không, bạn tôi?"}]' }] } }] }),
+      }),
+    })
+  assert.equal((await run({}))[0].vi_text, 'Anh có khỏe không, bạn tôi?')
+  assert.equal((await run({ style: 'xuanhuan' }))[0].vi_text, 'Anh có khỏe không, ngươi ta?')
+})

@@ -63,6 +63,16 @@ const VI_STYLE_DEFAULTS = {
     person_noun: 'kẻ',
     is_fantasy: false,
   },
+  friends: {
+    first_person: 'tôi',
+    first_plural: 'chúng ta',
+    second_person: 'cậu',
+    second_plural: 'các cậu',
+    third_male: 'anh ta',
+    third_female: 'cô ấy',
+    person_noun: 'người',
+    is_fantasy: false,
+  },
   modern_natural: {
     first_person: 'tôi',
     first_plural: 'chúng ta',
@@ -124,7 +134,7 @@ export function computeSegmentBudget(seg, nextSeg, targetLanguage = 'vi') {
   const gapAfter = nextSeg
     ? Number(Math.max(0, nextSeg.start - 0.06 - seg.end).toFixed(2))
     : 0.4
-  const rhythmSec = Number((slotSec + Math.min(0.3, gapAfter)).toFixed(2))
+  const rhythmSec = Number((slotSec + Math.min(0.4, gapAfter)).toFixed(2))
   const tgt = (targetLanguage || 'vi').toLowerCase()
 
   if (tgt === 'en') {
@@ -169,7 +179,73 @@ const VI_TIGHTEN_RULES = [
   [/\bđối với\b/gi, 'với'],
 ]
 
-export function polishViLineMobile(rawText, eff, applyFluency = true) {
+// Cùng bộ quy tắc với backend/services/vi_polisher.py (_MASTER_PRONOUN_RE): sửa bên này thì sửa cả bên kia
+const W0 = '(?<![-\\p{L}\\p{N}_])'
+const W1 = '(?![-\\p{L}\\p{N}_])'
+const words = (list) => `${W0}(?:${list.replace(/ /g, '\\s+')})${W1}`
+const PRONOUN_RE = new RegExp(
+  [
+    `(?<prot>${words(
+      'bạn (?:bè|thân|học|đời|đồng hành|cũ|mới|tốt|gái|trai|hữu|hàng|đọc|nhậu|vàng|chí cốt|tri kỷ)' +
+        '|(?:tình|kết|làm|bầu|đôi|người|những người|một người|thằng|con|đứa|nhỏ|nhóm|hội|đám) bạn' +
+        '|bạn của (?:tôi|ta|tao|mình|cậu|anh|em|chị|hắn|nàng|nó|họ|ông|bà)' +
+        '|(?:vua|bề|làm) tôi|tôi (?:luyện|tớ|đòi|đánh|vôi|thép|tinh)|người ta' +
+        '|(?:đất nước|nước|quê|dân tộc|ông cha) ta|ta thán|tao nhã' +
+        '|(?:cái|đặt|gọi|ghi|biết|nhớ|quên|hỏi|xưng|mang|có) tên (?:này|kia|đó|ấy|nào)' +
+        '|tên (?:này|kia|đó|ấy|nào) (?:là gì|nghe|rất|khá|của|có nghĩa)' +
+        '|cậu (?:bé|nhóc|trai|con|út|mợ|hai|ba|tư|năm|sáu|bảy|tám|chín|mười|ấm|chiêu|cả)' +
+        '|(?:ông|bà|thằng|con|mấy|nhiều) cậu' +
+        '|(?:chân|lông|cau|nhíu|châu|nhăn|mặt|mở) mày|mày (?:râu|mặt|mò|ngài)' +
+        '|(?:thằng|con|đứa|cậu|em|bé|mấy|lũ|chú|cô|một) nhóc|nhóc (?:con|này|kia|đó|ấy|tì)' +
+        '|nàng (?:tiên|công chúa|thơ)|gã (?:khổng lồ|hề|ăn xin|mù)' +
+        '|(?:dòng|cả|tên|một|ba|mấy) họ|họ (?:hàng|tên|tộc|nội|ngoại|nhà)' +
+        '|những người (?:thân|dân|làng|hâm mộ|xem|nghe|mua|bán|trong gia đình)'
+    )})`,
+    `(?<p1>${words('(?:chúng|bọn|tụi) (?:tôi|mình|ta)|(?:bọn|chúng) tao')})`,
+    `(?<p2>${words('các (?:bạn|cậu|ngươi|người)|(?:bọn|lũ) ngươi|(?:bọn|chúng|tụi|lũ) mày|tụi bay')})`,
+    `(?<p3>${words('(?:bọn|lũ) họ|bọn (?:hắn|nó)')})`,
+    `(?<h3>${W0}họ(?=\\s+(?:đang|đã|sẽ|vừa|muốn|nói|bảo|hỏi|kêu|làm|biết|thấy|đều|cũng|chẳng|không|dám|có\\s+lẽ|tưởng|đến|đi|chạy|tới)${W1}))`,
+    `(?<m3>${words('(?:anh|cậu|ông) (?:ấy|ta)|(?:hắn|gã|y) ta|(?:gã|tên) (?:đó|kia)|gã này|hắn')}` +
+      `|${W0}gã(?=\\s+(?:nói|cười|hét|nhìn|đến|đi|muốn|biết|không|đã|đang|sẽ|cũng|lại|vội|chỉ|bèn)${W1}))`,
+    `(?<f3>${words('(?:cô|chị|bà|nàng) (?:ấy|ta)|cô nàng|nàng|ả ta')})`,
+    `(?<pnp>${words('những (?:người|kẻ|tên)')})`,
+    `(?<pns>${words(
+      '(?:người|kẻ|tên) (?:này|kia|đó|ấy|nào|đứng đầu|đầu tiên|cuối cùng|dám|muốn|thấy|làm|gây|phản bội|đến từ|cầm đầu|bí ẩn|lạ mặt|can thiệp|cản đường|xuất hiện|ngại phiền)'
+    )})`,
+    `(?<s1>${words('tôi|ta|tao|tớ')})`,
+    `(?<s2>${words('bạn|ngươi|cậu|mày|nhóc')})`,
+  ].join('|'),
+  'giu'
+)
+
+export function applyPronounsMobile(rawText, eff, sourceText = '') {
+  const src = String(sourceText || '')
+  const pluralYou = /你们|尔等|诸位|各位/.test(src) && !/你(?!们)/.test(src)
+  const pluralWe = /我们|咱们/.test(src) && !/我(?!们)/.test(src)
+  const he = eff.third_male
+  const they = he === 'anh ta' ? 'bọn họ' : he === 'tên đó' ? 'lũ đó' : he === 'y' ? 'bọn chúng' : `bọn ${he}`
+  const likeCase = (rep, sample) => {
+    if (!rep || !/^\p{Lu}/u.test(sample)) return rep
+    return sample.length > 1 && sample === sample.toUpperCase() ? rep.toUpperCase() : rep[0].toUpperCase() + rep.slice(1)
+  }
+  return String(rawText || '')
+    .normalize('NFC')
+    .replace(PRONOUN_RE, (raw, ...rest) => {
+      const g = rest[rest.length - 1]
+      if (g.prot) return raw
+      if (g.p1) return likeCase(eff.first_plural, raw)
+      if (g.p2) return likeCase(eff.second_plural, raw)
+      if (g.p3 || g.h3) return he === 'anh ta' ? raw : likeCase(they, raw)
+      if (g.m3) return likeCase(he, raw)
+      if (g.f3) return likeCase(eff.third_female, raw)
+      if (g.pnp) return `${raw.split(/\s+/)[0]} ${eff.person_noun}`
+      if (g.pns) return raw.replace(/^\S+/, (noun) => likeCase(eff.person_noun, noun))
+      if (g.s1) return likeCase(pluralWe ? eff.first_plural : eff.first_person, raw)
+      return likeCase(pluralYou ? eff.second_plural : eff.second_person, raw)
+    })
+}
+
+export function polishViLineMobile(rawText, eff, applyFluency = true, sourceText = '') {
   let text = String(rawText || '').trim()
   if (!text) return ''
 
@@ -179,67 +255,7 @@ export function polishViLineMobile(rawText, eff, applyFluency = true) {
     }
   }
 
-  // Protect collocations ('cái tên', 'tao nhã', 'đất nước ta', 'chúng ta')
-  const protectedMap = []
-  const protect = (re) => {
-    text = text.replace(re, (m) => {
-      const tok = `__PRT${protectedMap.length}__`
-      protectedMap.push([tok, m])
-      return tok
-    })
-  }
-  protect(/\b(cái tên|họ tên|tên là|tên gọi|tao nhã|thanh tao|đất nước ta|nước ta|dân ta|ông ta|bà ta)\b/gi)
-  protect(/\b(chúng tôi|chúng ta|chúng mình|các bạn|các ngươi|các người|anh ấy|cô ấy|anh ta|cô ta)\b/gi)
-
-  // Single-pass pronoun swap
-  if (eff.first_person && eff.first_person.toLowerCase() !== 'tôi') {
-    text = text.replace(/\b(tôi|mình|tớ)\b/gi, (m) =>
-      m[0] === m[0].toUpperCase()
-        ? eff.first_person[0].toUpperCase() + eff.first_person.slice(1)
-        : eff.first_person
-    )
-  }
-  if (eff.second_person && eff.second_person.toLowerCase() !== 'bạn') {
-    text = text.replace(/\b(bạn|cậu)\b/gi, (m) =>
-      m[0] === m[0].toUpperCase()
-        ? eff.second_person[0].toUpperCase() + eff.second_person.slice(1)
-        : eff.second_person
-    )
-  }
-
-  for (let i = protectedMap.length - 1; i >= 0; i--) {
-    const [tok, orig] = protectedMap[i]
-    text = text.split(tok).join(orig)
-  }
-
-  if (eff.first_plural) {
-    text = text.replace(/\b(chúng tôi|chúng mình)\b/gi, (m) =>
-      m[0] === m[0].toUpperCase()
-        ? eff.first_plural[0].toUpperCase() + eff.first_plural.slice(1)
-        : eff.first_plural
-    )
-  }
-  if (eff.second_plural) {
-    text = text.replace(/\b(các bạn)\b/gi, (m) =>
-      m[0] === m[0].toUpperCase()
-        ? eff.second_plural[0].toUpperCase() + eff.second_plural.slice(1)
-        : eff.second_plural
-    )
-  }
-  if (eff.third_male) {
-    text = text.replace(/\b(anh ấy|anh ta)\b/gi, (m) =>
-      m[0] === m[0].toUpperCase()
-        ? eff.third_male[0].toUpperCase() + eff.third_male.slice(1)
-        : eff.third_male
-    )
-  }
-  if (eff.third_female) {
-    text = text.replace(/\b(cô ấy|cô ta)\b/gi, (m) =>
-      m[0] === m[0].toUpperCase()
-        ? eff.third_female[0].toUpperCase() + eff.third_female.slice(1)
-        : eff.third_female
-    )
-  }
+  text = applyPronounsMobile(text, eff, sourceText)
 
   if (text && /^[a-zà-ỹ]/.test(text)) {
     text = text[0].toUpperCase() + text.slice(1)
@@ -305,7 +321,7 @@ function extractJsonArray(raw) {
   throw new Error('Không phân tích được JSON kết quả dịch.')
 }
 
-let _geminiGlobalCooldownUntil = 0
+const _geminiModelCooldownUntil = new Map()
 
 function parseGeminiRetryDelayMs(respText, headers = {}) {
   const retryAfter = Number(headers?.['retry-after'])
@@ -320,13 +336,6 @@ function parseGeminiRetryDelayMs(respText, headers = {}) {
     }
   }
   return 0
-}
-
-async function waitGeminiCooldown() {
-  const now = Date.now()
-  if (_geminiGlobalCooldownUntil > now) {
-    await new Promise((r) => setTimeout(r, _geminiGlobalCooldownUntil - now))
-  }
 }
 
 async function executeGeminiWithChain(preferredModel, sendForModel, onStatus = null) {
@@ -350,47 +359,95 @@ async function executeGeminiWithChain(preferredModel, sendForModel, onStatus = n
 
   let lastErr = null
   const deadline = Date.now() + 90_000 // quá mốc này thì báo lỗi, không để thanh tiến trình đứng mãi
-  for (let mIdx = 0; mIdx < models.length; mIdx++) {
-    const modelId = models[mIdx]
-    // Resilient retry on 429/503 with global RPM cooldown so long 20-60 min videos NEVER stop halfway!
-    const maxTries = modelId.includes('flash') ? 6 : 2
-    for (let attempt = 0; attempt < maxTries; attempt++) {
-      await waitGeminiCooldown()
-      let resp
-      try {
-        resp = await sendForModel(modelId)
-      } catch (netErr) {
-        lastErr = netErr
-        if (Date.now() > deadline) throw lastErr
-        onStatus?.('Chưa kết nối được Gemini, đang thử lại (kiểm tra mạng)...')
-        const netDelay = Math.round(1500 * Math.pow(1.7, attempt) + Math.random() * 500)
-        await new Promise((r) => setTimeout(r, Math.min(18000, netDelay)))
-        continue
-      }
-      if (resp.status >= 200 && resp.status < 300) {
-        const data = JSON.parse(resp.text || '{}')
-        const parts = data?.candidates?.[0]?.content?.parts || []
-        return parts.map((p) => p.text || '').join('')
-      }
-      lastErr = new Error(`Gemini HTTP ${resp.status}: ${(resp.text || '').slice(0, 180)}`)
-      if (![404, 429, 500, 502, 503, 504].includes(resp.status)) throw lastErr
-      if (resp.status === 404) break
-      if (resp.status === 429 && /PerDay/i.test(resp.text || '')) break // hết lượt trong ngày: chờ vô ích, đổi model
+  const deadModels = new Set()
+  const triesByModel = new Map()
+  const maxTriesFor = (m) => (m.toLowerCase().includes('flash') ? 6 : 2)
 
-      const serverHintMs = parseGeminiRetryDelayMs(resp.text, resp.headers)
-      const backoffMs =
-        resp.status === 429
-          ? Math.max(serverHintMs, Math.min(32000, Math.round(2800 * Math.pow(1.9, attempt))))
-          : Math.min(15000, Math.round(1400 * Math.pow(1.8, attempt)))
-      const jitterMs = Math.round(Math.random() * 600)
-      const waitMs = backoffMs + jitterMs
+  // Per-model RPM cooldown + 0ms instant overflow across flash-lite / flash / 2.5-flash-lite buckets
+  // (~3x RPM throughput on 1-hour videos without getting stuck sleeping when sibling models have quota!)
+  while (Date.now() <= deadline) {
+    const active = models.filter((m) => !deadModels.has(m) && (triesByModel.get(m) || 0) < maxTriesFor(m))
+    if (active.length === 0) break
+
+    const now = Date.now()
+    let modelId = active.find((m) => (_geminiModelCooldownUntil.get(m) || 0) <= now)
+    if (!modelId) {
+      let earliest = active[0]
+      let earliestAt = _geminiModelCooldownUntil.get(earliest) || 0
+      for (let i = 1; i < active.length; i++) {
+        const t = _geminiModelCooldownUntil.get(active[i]) || 0
+        if (t < earliestAt) {
+          earliest = active[i]
+          earliestAt = t
+        }
+      }
+      const sleepMs = Math.max(0, earliestAt - now)
+      if (now + sleepMs > deadline) throw lastErr || new Error('Gemini API thất bại')
+      if (sleepMs > 0) {
+        await new Promise((r) => setTimeout(r, sleepMs))
+      }
+      continue
+    }
+
+    const attempt = triesByModel.get(modelId) || 0
+    triesByModel.set(modelId, attempt + 1)
+
+    let resp
+    try {
+      resp = await sendForModel(modelId)
+    } catch (netErr) {
+      lastErr = netErr
+      if (Date.now() > deadline) throw lastErr
+      onStatus?.('Chưa kết nối được Gemini, đang thử lại (kiểm tra mạng)...')
+      const netDelay = Math.min(18000, Math.round(1500 * Math.pow(1.7, attempt) + Math.random() * 500))
+      if (Date.now() + netDelay > deadline) throw lastErr
+      await new Promise((r) => setTimeout(r, netDelay))
+      continue
+    }
+
+    if (resp.status >= 200 && resp.status < 300) {
+      _geminiModelCooldownUntil.delete(modelId)
+      const data = JSON.parse(resp.text || '{}')
+      const parts = data?.candidates?.[0]?.content?.parts || []
+      return parts.map((p) => p.text || '').join('')
+    }
+
+    lastErr = new Error(`Gemini HTTP ${resp.status}: ${(resp.text || '').slice(0, 180)}`)
+    if (
+      resp.status === 400 &&
+      !modelId.toLowerCase().includes('flash') &&
+      !/API[_ ]?KEY/i.test(resp.text || '') &&
+      models.length > 1
+    ) {
+      deadModels.add(modelId)
+      continue
+    }
+    if (![404, 429, 500, 502, 503, 504].includes(resp.status)) throw lastErr
+    if (resp.status === 404 || (resp.status === 429 && /PerDay/i.test(resp.text || ''))) {
+      deadModels.add(modelId) // hết lượt trong ngày hoặc model không tồn tại: đổi model ngay trong 0ms
+      continue
+    }
+
+    const serverHintMs = parseGeminiRetryDelayMs(resp.text, resp.headers)
+    const backoffMs =
+      resp.status === 429
+        ? Math.max(serverHintMs, Math.min(32000, Math.round(2800 * Math.pow(1.9, attempt))))
+        : Math.min(15000, Math.round(1400 * Math.pow(1.8, attempt)))
+    const jitterMs = Math.round(Math.random() * 600)
+    const waitMs = backoffMs + jitterMs
+    _geminiModelCooldownUntil.set(modelId, Math.max(_geminiModelCooldownUntil.get(modelId) || 0, Date.now() + waitMs))
+
+    const hasReadySibling = models.some(
+      (m) =>
+        !deadModels.has(m) &&
+        (triesByModel.get(m) || 0) < maxTriesFor(m) &&
+        (_geminiModelCooldownUntil.get(m) || 0) <= Date.now()
+    )
+    if (!hasReadySibling) {
       if (Date.now() + waitMs > deadline) throw lastErr
-
       if (resp.status === 429) {
-        _geminiGlobalCooldownUntil = Math.max(_geminiGlobalCooldownUntil, Date.now() + waitMs)
         onStatus?.(`Gemini tạm giới hạn tốc độ, tự chờ ${Math.ceil(waitMs / 1000)}s rồi tiếp tục (không dừng giữa chừng)...`)
       }
-      await new Promise((r) => setTimeout(r, waitMs))
     }
   }
   throw lastErr || new Error('Gemini API thất bại')
@@ -773,6 +830,69 @@ function describeSttError(err) {
   return `${why} (${msg.slice(0, 90)})`
 }
 
+/** Hơn 12 chữ Hán mỗi giây là nhanh hơn người nói được. */
+function isTooDense(seg) {
+  const units = (String(seg.source_text || '').match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length
+  return units >= 10 && units / Math.max(0.2, seg.end - seg.start) > 12
+}
+
+// \W trong JavaScript coi chữ Hán, Nhật, Hàn là ký hiệu nên phải lọc theo \p{L}
+export const bareText = (text) => String(text || '').replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase()
+
+/** Số chữ chung theo đúng thứ tự (dãy con chung dài nhất). */
+function sharedChars(a, b) {
+  let row = new Array(b.length + 1).fill(0)
+  for (const ch of a) {
+    const next = [0]
+    for (let j = 1; j <= b.length; j++) next[j] = ch === b[j - 1] ? row[j - 1] + 1 : Math.max(row[j], next[j - 1])
+    row = next
+  }
+  return row[b.length]
+}
+
+const overlapSec = (a, b) => Math.min(a.end, b.end) - Math.max(a.start, b.start)
+
+/** Chữ trên hình có đúng là phụ đề của lời đang nói không. Cùng tiêu chí với _captions_match_speech ở backend. */
+export function captionsMatchSpeech(audioSegs, ocrSegs) {
+  let heard = 0
+  let shared = 0
+  let lines = 0
+  const shown = new Map()
+  for (const a of audioSegs) {
+    const near = ocrSegs.filter((o) => overlapSec(a, o) > 0.1)
+    const text = bareText(a.source_text)
+    if (!near.length || !text) continue
+    lines++
+    heard += text.length
+    shared += sharedChars(text, near.map((o) => bareText(o.source_text)).join(''))
+    near.forEach((o) => shown.set(o.id, bareText(o.source_text).length))
+  }
+  const shownTotal = [...shown.values()].reduce((x, y) => x + y, 0)
+  return lines >= 4 && shared >= 0.6 * heard && shownTotal <= 1.6 * heard
+}
+
+/** Phụ đề đã khớp lời nói thì giữ đủ từng dòng; giọng nói chỉnh mốc giờ và bù câu không có phụ đề. */
+export function captionsFirst(audioSegs, ocrSegs) {
+  const nearest = (times, t) =>
+    times.filter((x) => Math.abs(x - t) <= 0.3).sort((x, y) => Math.abs(x - t) - Math.abs(y - t))[0] ?? t
+  const out = ocrSegs.map((o) => {
+    const start = nearest(audioSegs.map((a) => a.start), o.start)
+    const end = Math.max(start + 0.25, nearest(audioSegs.map((a) => a.end), o.end))
+    return { ...o, start: Number(start.toFixed(3)), end: Number(end.toFixed(3)) }
+  })
+  for (const a of audioSegs) {
+    const covered = ocrSegs.reduce((sum, o) => sum + Math.max(0, overlapSec(a, o)), 0)
+    if (covered >= 0.4 * (a.end - a.start)) continue
+    const text = bareText(a.source_text)
+    const near = ocrSegs
+      .filter((o) => o.start < a.end + 1.5 && o.end > a.start - 1.5)
+      .map((o) => bareText(o.source_text))
+      .join('')
+    if (text && sharedChars(text, near) < 0.7 * text.length) out.push({ ...a })
+  }
+  return out
+}
+
 export async function transcribeIslandsMobile({
   pcm16k = null,
   loadFallbackPcm = null,
@@ -804,19 +924,33 @@ export async function transcribeIslandsMobile({
   let failedIslands = [...islands]
   const geminiSegments = []
   let sttError = null
-  // Khóa sai hoặc bị từ chối: thử lại hay chia nhỏ lô đều vô ích
+  // Khóa sai, bị từ chối hoặc hết lượt trong ngày: thử lại hay chia nhỏ lô đều vô ích
   const isFatal = (e) => /HTTP (400|401|403)\b/.test(String(e?.message))
+  const isRateLimit = (e) => /HTTP 429\b/.test(String(e?.message))
+  const isDailyQuota = (e) => /PerDay/i.test(String(e?.message || ''))
 
-  // Tier 1: Turbo 4-Worker Native ADTS AAC 16kHz Batch, tối đa 36 cụm/lô (10.8x smaller upload, 0MB JS bridge overhead)
+  // Tier 1: Turbo 4-Worker Native ADTS AAC 16kHz Batch
+  // Giới hạn an toàn tối đa 56 cụm HOẶC ~120s âm thanh/lô để giảm mạnh bão 429 trên video 1 tiếng
+  // mà vẫn giữ độ chính xác đánh số idx tuyệt đối (không trôi số, không cụt JSON).
   if (geminiKey) {
     const validIslands = islands.filter((isl) => (isl.end - isl.start) >= 0.16)
     const useNativeAacBatch = typeof nativeGeminiAudioBatch === 'function'
-    // Chia đều cho 4 luồng: video ngắn thì lô nhỏ, trả về nhanh hơn hẳn một lô 36
-    const batchSize = useNativeAacBatch ? Math.max(10, Math.min(36, Math.ceil(validIslands.length / 4))) : 18
+    const batchSize = useNativeAacBatch ? Math.max(10, Math.min(56, Math.ceil(validIslands.length / 4))) : 18
+    const maxBatchAudioSec = useNativeAacBatch ? 120 : 70
     const batches = []
-    for (let b = 0; b < validIslands.length; b += batchSize) {
-      batches.push(validIslands.slice(b, b + batchSize))
+    let curBatch = []
+    let curAudioSec = 0
+    for (const isl of validIslands) {
+      const dur = Math.max(0.2, (isl.end || 0) - (isl.start || 0))
+      if (curBatch.length > 0 && (curBatch.length >= batchSize || curAudioSec + dur > maxBatchAudioSec)) {
+        batches.push(curBatch)
+        curBatch = []
+        curAudioSec = 0
+      }
+      curBatch.push(isl)
+      curAudioSec += dur
     }
+    if (curBatch.length > 0) batches.push(curBatch)
 
     const promptHeader =
       `Transcribe EVERY numbered audio clip VERBATIM in its ORIGINAL spoken language (${language === 'auto' ? 'detect it' : `probably ${language}, but follow the audio`}).\n` +
@@ -896,19 +1030,25 @@ export async function transcribeIslandsMobile({
     const batchResults = new Array(batches.length)
     const unrecoveredIslands = []
     let completedBatches = 0
-    const concurrency = Math.min(4, batches.length)
+    const baseConcurrency = Math.min(4, batches.length)
     let anySucceeded = false
+    let succeededBatches = 0
+    let seen429 = false
     let offline = false // cả lượt thử đầu không tới được Gemini: chạy tiếp các lô còn lại chỉ tốn hàng chục phút
 
     const runBatchIsolated = async (chunkIslands) => {
       try {
         const res = await transcribeChunkGroup(chunkIslands)
         anySucceeded = true
+        succeededBatches++
         return res
       } catch (err) {
         sttError = err
+        if (isRateLimit(err)) seen429 = true
         if (!anySucceeded && !/HTTP \d/.test(String(err?.message))) offline = true
-        if (chunkIslands.length > 4 && !isFatal(err) && !offline) {
+        // Không chia đôi lô khi gặp HTTP 429 (tránh nhân đôi số request và kéo dài thời gian chờ);
+        // chỉ chia đôi khi lỗi JSON/cụt câu/5xx để nghe kỹ lại từng nửa.
+        if (chunkIslands.length > 6 && !isFatal(err) && !isRateLimit(err) && !offline) {
           const mid = Math.ceil(chunkIslands.length / 2)
           const res = []
           try {
@@ -929,88 +1069,220 @@ export async function transcribeIslandsMobile({
       }
     }
 
-    const sttWorker = async (workerIdx) => {
-      for (let bIdx = workerIdx; bIdx < batches.length; bIdx += concurrency) {
-        if (offline || (sttError && isFatal(sttError))) unrecoveredIslands.push(...batches[bIdx])
-        else batchResults[bIdx] = await runBatchIsolated(batches[bIdx])
+    // Hàng đợi chung tự động chia việc (work-stealing) + tự nâng 4 -> 6 luồng HTTP/2 trên video dài khi mạng mượt
+    let doneClipsTotal = 0
+    let nextBatchIdx = 0
+    let extraSpawned = false
+    const workerPromises = []
+    const shouldAbortRemaining = () =>
+      offline || Boolean(sttError && (isFatal(sttError) || isDailyQuota(sttError)))
+
+    const sttWorker = async (isExtraWorker = false) => {
+      while (nextBatchIdx < batches.length) {
+        if (isExtraWorker && (seen429 || shouldAbortRemaining())) return
+        const bIdx = nextBatchIdx++
+        if (bIdx >= batches.length) break
+        if (shouldAbortRemaining()) {
+          unrecoveredIslands.push(...batches[bIdx])
+        } else {
+          batchResults[bIdx] = await runBatchIsolated(batches[bIdx])
+          if (
+            !extraSpawned &&
+            useNativeAacBatch &&
+            batches.length > 5 &&
+            succeededBatches >= 2 &&
+            !seen429 &&
+            !shouldAbortRemaining()
+          ) {
+            extraSpawned = true
+            const extraCount = Math.min(2, batches.length - nextBatchIdx)
+            for (let e = 0; e < extraCount; e++) {
+              workerPromises.push(sttWorker(true))
+            }
+          }
+        }
         completedBatches++
-        const doneClips = Math.min(validIslands.length, completedBatches * batchSize)
+        doneClipsTotal += batches[bIdx].length
         onProgress?.(
           Math.round(22 + (completedBatches / batches.length) * 56),
-          `Đang nghe AI Turbo AAC 16kHz (${doneClips}/${validIslands.length} cụm thoại)...`
+          `Đang nghe AI Turbo AAC 16kHz (${doneClipsTotal}/${validIslands.length} cụm thoại)...`
         )
       }
     }
 
-    await Promise.all(Array.from({ length: concurrency }, (_, w) => sttWorker(w)))
+    for (let w = 0; w < baseConcurrency; w++) {
+      workerPromises.push(sttWorker(false))
+    }
+    while (workerPromises.length > 0) {
+      const snapshot = workerPromises.splice(0, workerPromises.length)
+      await Promise.all(snapshot)
+    }
     geminiSegments.push(...batchResults.flat().filter(Boolean))
 
-    // Recovery pass: NEVER drop the second half of a long video on temporary RPM limits!
+    // Recovery pass: gom tối đa 48 cụm / 105s thoại (ít request hơn hẳn 24 cụm -> đỡ dính 429),
+    // có cập nhật % thực từng lô, và dừng NGAY nếu hết lượt trong ngày / lỗi mạng / lượt 1 không cứu được cụm nào.
     let stillMissing = unrecoveredIslands
-    // Chưa lô nào thành công thì dịch vụ đang hỏng hẳn, không nghe bù nữa
-    for (let pass = 1; pass <= 2 && stillMissing.length > 0 && geminiSegments.length > 0 && !isFatal(sttError); pass++) {
+    for (let pass = 1; pass <= 2 && stillMissing.length > 0 && geminiSegments.length > 0 && !isFatal(sttError) && !isDailyQuota(sttError); pass++) {
+      const basePct = 78 + pass * 3 // pass 1: 81%, pass 2: 84%
       onProgress?.(
-        78 + pass * 3,
-        `Đang nghe bù ${stillMissing.length} cụm thoại còn sót để đủ 100% video (lượt ${pass})...`
+        basePct,
+        `Đang nghe bù ${stillMissing.length} cụm thoại còn sót (lượt ${pass})...`
       )
-      await new Promise((r) => setTimeout(r, 8000 * pass))
+      // _geminiGlobalCooldownUntil đã giữ đúng Retry-After từ server nên chỉ nghỉ ngắn
+      await new Promise((r) => setTimeout(r, 1500 * pass))
+      const recMaxClips = useNativeAacBatch ? 48 : 16
+      const recMaxAudioSec = useNativeAacBatch ? 105 : 65
+      const recBatches = []
+      let rCur = []
+      let rSec = 0
+      for (const isl of stillMissing) {
+        const d = Math.max(0.2, (isl.end || 0) - (isl.start || 0))
+        if (rCur.length > 0 && (rCur.length >= recMaxClips || rSec + d > recMaxAudioSec)) {
+          recBatches.push(rCur)
+          rCur = []
+          rSec = 0
+        }
+        rCur.push(isl)
+        rSec += d
+      }
+      if (rCur.length > 0) recBatches.push(rCur)
+
       const nextMissing = []
-      for (let i = 0; i < stillMissing.length; i += 10) {
-        const sub = stillMissing.slice(i, i + 10)
-        try {
-          const recovered = await transcribeChunkGroup(sub)
-          geminiSegments.push(...recovered)
-        } catch {
-          nextMissing.push(...sub)
+      const recWorkers = Math.min(3, recBatches.length)
+      let nextRecIdx = 0
+      let recDone = 0
+      let recoveredInPass = 0
+      let stopPass = false
+      const recWorker = async () => {
+        while (nextRecIdx < recBatches.length) {
+          const i = nextRecIdx++
+          if (i >= recBatches.length) break
+          const sub = recBatches[i]
+          if (stopPass) {
+            nextMissing.push(...sub)
+            recDone++
+            continue
+          }
+          try {
+            const recovered = await transcribeChunkGroup(sub)
+            geminiSegments.push(...recovered)
+            recoveredInPass += recovered.length
+          } catch (recErr) {
+            sttError = recErr
+            nextMissing.push(...sub)
+            if (isFatal(recErr) || isDailyQuota(recErr) || (recoveredInPass === 0 && !/HTTP \d/.test(String(recErr?.message)))) {
+              stopPass = true
+            }
+          }
+          recDone++
+          onProgress?.(
+            Math.min(basePct + 2, basePct + Math.round((recDone / recBatches.length) * 2)),
+            `Đang nghe bù lô ${recDone}/${recBatches.length} (còn ${stillMissing.length} cụm, lượt ${pass})...`
+          )
         }
       }
+      await Promise.all(Array.from({ length: recWorkers }, () => recWorker()))
       stillMissing = nextMissing
+      if (stopPass || recoveredInPass === 0) break
+    }
+    // Nghe cả lô, Gemini đôi khi chép luôn lời của đoạn kế bên: chữ dày quá mức người nói được thì hỏi lại riêng đoạn đó
+    if (!seen429 && !isFatal(sttError)) {
+      const crowded = geminiSegments.filter(isTooDense).slice(0, 12)
+      for (let i = 0; i < crowded.length; i += 4) {
+        await Promise.all(
+          crowded.slice(i, i + 4).map(async (seg) => {
+            const [alone] = await transcribeChunkGroup([{ start: seg.start, end: seg.end }]).catch(() => [])
+            if (alone && alone.source_text.length < seg.source_text.length) seg.source_text = alone.source_text
+          })
+        )
+      }
     }
     failedIslands = stillMissing
     // If Gemini succeeded on >= 92% of clips, don't force a 75MB WASM download for a few pure-noise clips
     if (geminiSegments.length > 0 && failedIslands.length <= Math.max(2, Math.floor(validIslands.length * 0.08))) {
       failedIslands = []
     }
-  }
-
-  // Tier 2 (Zero-Key Free or Lazy Fallback for remaining failed clips on 15m+ videos): On-Device Whisper ONNX
-  const fallbackSegments = []
-  let activePcm16k = pcm16k
-  // Chỉ nghe bù khi Gemini đã nghe được một phần. Hỏng hẳn (khóa sai, mất mạng) thì báo lỗi ngay,
-  // không lẳng lặng bắt điện thoại chạy Whisper cho cả video
-  if (failedIslands.length > 0 && geminiSegments.length > 0 && (!activePcm16k || activePcm16k.length === 0) && typeof loadFallbackPcm === 'function') {
-    try {
-      onProgress?.(82, `Đang nạp âm thanh cục bộ để Whisper nghe bù ${failedIslands.length} đoạn còn sót...`)
-      activePcm16k = await loadFallbackPcm()
-    } catch (loadErr) {
-      console.warn('Could not load fallback PCM for Whisper:', loadErr)
+    // Trên video dài, nếu còn sót > 30 cụm do hết quota Gemini thì báo cảnh báo ngay thay vì
+    // tự bắt điện thoại chạy whisper-tiny 30-50 phút với độ chính xác thấp hơn.
+    if (geminiSegments.length > 0 && failedIslands.length > 30) {
+      onMissing?.(failedIslands.length)
+      failedIslands = []
     }
   }
 
+  // Tier 2 (Zero-Key Free or Lazy Fallback for remaining failed clips): On-Device Whisper ONNX
+  // Cắt trực tiếp đúng các cụm còn sót từ cache audio_16k.pcm thay vì giải mã lại cả video 1 tiếng!
+  const fallbackSegments = []
+  let activePcm16k = pcm16k
+  // Mỗi lần chỉ giữ vài đoạn trong RAM: video 1 tiếng mà lấy hết một lượt là hơn 100MB qua cầu nối WebView
+  const CLIP_CHUNK = 16
+  let clipChunk = []
+  let clipChunkStart = -1
+  let canReadClips = typeof readWavBatch === 'function'
+
+  const decodeWavB64ToFloat32 = (b64) => {
+    if (!b64) return new Float32Array(0)
+    const bin = atob(b64)
+    const off = bin.length > 44 ? 44 : 0
+    const count = Math.floor((bin.length - off) / 2)
+    const out = new Float32Array(count)
+    for (let k = 0; k < count; k++) {
+      let v = bin.charCodeAt(off + k * 2) | (bin.charCodeAt(off + k * 2 + 1) << 8)
+      if (v >= 0x8000) v -= 0x10000
+      out[k] = v / 32768.0
+    }
+    return out
+  }
+
+  const readClip = async (i) => {
+    if (!activePcm16k?.length && canReadClips) {
+      const from = i - (i % CLIP_CHUNK)
+      try {
+        if (clipChunkStart !== from) {
+          const want = failedIslands.slice(from, from + CLIP_CHUNK)
+          const clipsB64 = await readWavBatch(want)
+          if (!Array.isArray(clipsB64) || clipsB64.length !== want.length) throw new Error('thiếu đoạn âm thanh')
+          clipChunk = clipsB64.map(decodeWavB64ToFloat32)
+          clipChunkStart = from
+        }
+        return clipChunk[i - from]
+      } catch (sliceErr) {
+        console.warn('Direct WAV slice read failed, falling back to full PCM load:', sliceErr)
+        canReadClips = false
+      }
+    }
+    if (!activePcm16k?.length && typeof loadFallbackPcm === 'function') activePcm16k = await loadFallbackPcm()
+    if (!activePcm16k?.length) throw new Error('Không đọc được âm thanh của video để nghe trên máy.')
+    const i0 = Math.max(0, Math.floor(failedIslands[i].start * sr))
+    const i1 = Math.min(activePcm16k.length, Math.ceil(failedIslands[i].end * sr))
+    return activePcm16k.slice(i0, i1)
+  }
+
   let unrecoveredAfterWhisper = failedIslands.length
-  if (failedIslands.length > 0 && activePcm16k && activePcm16k.length > 0) {
+  // Có khóa mà Gemini hỏng hẳn (khóa sai, hết lượt, mất mạng) thì báo lỗi ngay ở dưới,
+  // không lẳng lặng bắt điện thoại chạy Whisper cho cả video
+  if (failedIslands.length > 0 && (!geminiKey || geminiSegments.length > 0)) {
     try {
       onProgress?.(failedIslands.length < islands.length ? 84 : 24, 'Đang chạy bộ nghe giọng Whisper trực tiếp trên thiết bị...')
       const asr = await getOnDeviceWhisperPipeline((msg) => onProgress?.(failedIslands.length < islands.length ? 85 : 26, msg))
       const langMap = { zh: 'chinese', ja: 'japanese', en: 'english', ko: 'korean' }
       const whisperLang = langMap[language] || undefined
 
-      unrecoveredAfterWhisper = 0
       for (let i = 0; i < failedIslands.length; i++) {
         const isl = failedIslands[i]
         onProgress?.(
           Math.round(30 + ((i + 1) / Math.max(1, failedIslands.length)) * 48),
           `Đang nghe Offline câu ${i + 1}/${failedIslands.length}...`
         )
-        const i0 = Math.max(0, Math.floor(isl.start * sr))
-        const i1 = Math.min(activePcm16k.length, Math.ceil(isl.end * sr))
-        const slice = activePcm16k.slice(i0, i1)
-        if (slice.length < sr * 0.16) continue
-
-        const out = await asr(slice, {
-          ...(whisperLang ? { language: whisperLang } : {}),
-          task: 'transcribe',
-        })
+        const slice = await readClip(i)
+        const out =
+          slice.length < sr * 0.16
+            ? null
+            : await asr(slice, {
+                ...(whisperLang ? { language: whisperLang } : {}),
+                task: 'transcribe',
+              })
+        unrecoveredAfterWhisper--
         const txt = String(out?.text || '').trim()
         if (!txt || /(字幕|谢谢观看|ご視聴ありがとう|thanks for watching)/i.test(txt)) continue
         fallbackSegments.push({
@@ -1218,8 +1490,12 @@ export async function translateSegmentsMobile({
 
     const pronounGuide =
       tgt === 'vi'
-        ? `Xưng hô bắt buộc: ngôi 1 "${eff.first_person}", ngôi 2 "${eff.second_person}", ngôi 3 "${eff.third_male}/${eff.third_female}", chỉ người "${eff.person_noun}".`
+        ? `Xưng hô bắt buộc: ngôi 1 "${eff.first_person}" (nhiều người: "${eff.first_plural}"), ngôi 2 "${eff.second_person}" (nhiều người: "${eff.second_plural}"), ngôi 3 "${eff.third_male}/${eff.third_female}", chỉ người "${eff.person_noun}".`
         : `Natural spoken dubbing style (${translationConfig?.style || 'auto_smooth'}).`
+    const naturalGuide =
+      tgt === 'vi'
+        ? `Đọc cả đoạn để biết ai đang nói với ai rồi mới dịch. Mỗi dòng phải là câu người Việt nói thật: trọn ý, thêm từ đệm (à, nhé, đấy, chứ, thôi) khi hợp, hỏi hay bảo người đối diện thì có gọi họ (vd 'Đổi máy mới à' nên là '${eff.second_person} đổi máy mới à?'), không cắt cụt thành mẩu chữ rời, không dịch từng chữ. Giữ đúng ý phủ định, con số và tên riêng.`
+        : 'Read the whole passage first so every line stays natural and complete.'
 
     const cardCapHint =
       tgt === 'zh' || tgt === 'ja'
@@ -1295,6 +1571,7 @@ export async function translateSegmentsMobile({
         `2. ${cardCapHint}\n` +
         `3. Natural spoken cinema dialogue, zero stiff machine translation. Items with "translate":false are context-only; DO NOT output them.\n` +
         `4. ${pronounGuide}\n` +
+        `5. ${naturalGuide}\n` +
         `Context: ${eff.context_note}\n` +
         `Return ONLY a JSON array for translate=true items: [{"id":"...","vi_text":"..."}]\n` +
         `Items:\n${JSON.stringify(payload)}`
@@ -1409,13 +1686,18 @@ export async function translateSegmentsMobile({
   }
   failed.push(...targets.filter((s) => !String(translatedMap[s.id] || '').trim()).map((s) => s.id))
 
+  // Như bản máy tính: để "Tự động" thì tin cách xưng hô AI chọn theo ngữ cảnh, chỉ ép khi người dùng đã chọn kiểu
+  const cfg = translationConfig || {}
+  const forcePronouns = Boolean(
+    (cfg.style && cfg.style !== 'auto_smooth') || cfg.first_person || cfg.second_person || cfg.third_male || cfg.person_noun
+  )
   const mappedSegments = segments.map((seg, idx) => {
     const isTarget = !targetSet || targetSet.has(seg.id)
     if (!isTarget) return seg
     let vi = translatedMap[seg.id] || seg.vi_text || ''
     if (!vi) return seg
-    if (tgt === 'vi') {
-      vi = polishViLineMobile(vi, eff, usedGoogleFallback)
+    if (tgt === 'vi' && (usedGoogleFallback || forcePronouns)) {
+      vi = polishViLineMobile(vi, eff, usedGoogleFallback, seg.source_text)
     }
     const nxt = idx + 1 < segments.length ? segments[idx + 1] : null
     const bgt = computeSegmentBudget(seg, nxt, tgt)

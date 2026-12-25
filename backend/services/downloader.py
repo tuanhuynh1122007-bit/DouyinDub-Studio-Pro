@@ -120,7 +120,74 @@ def probe_media(video_path: Path) -> dict:
         "fps": fps,
         "duration": round(duration, 3),
         "has_audio": a_stream is not None,
+        "video_codec": str(v_stream.get("codec_name") or "").lower(),
+        "codec_tag": str(v_stream.get("codec_tag_string") or "").lower(),
+        "pix_fmt": str(v_stream.get("pix_fmt") or "").lower(),
     }
+
+
+def ensure_browser_compatible_h264(
+    video_path: Path,
+    log: Optional[Callable[[str], None]] = None,
+    force: bool = False,
+    output_path: Optional[Path] = None,
+) -> bool:
+    """Chuyển video HEVC / hev1 (ByteVC1) / 10-bit / MPEG-4 sang H.264 avc1 yuv420p +faststart
+    để trình duyệt và WebView không bao giờ rơi vào cảnh chỉ phát tiếng + chữ mà đứng/đen hình.
+    Có output_path thì ghi ra file đó và giữ nguyên video gốc."""
+    meta = probe_media(video_path)
+    v_codec = meta.get("video_codec", "")
+    v_tag = meta.get("codec_tag", "")
+    pix_fmt = meta.get("pix_fmt", "")
+    is_compat = (
+        v_codec == "h264"
+        and v_tag != "hev1"
+        and pix_fmt in ("yuv420p", "yuvj420p", "")
+    )
+    if is_compat and not force:
+        return False
+
+    if log:
+        log(f"Phát hiện luồng hình {v_codec or 'lạ'} ({pix_fmt or 'raw'}) -> đồng bộ sang H.264 avc1 tương thích trình phát...")
+    target = output_path or video_path
+    staging = target.with_name(f"{target.stem}.part.mp4")
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(video_path),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "18",
+        "-vf",
+        "crop=trunc(iw/2)*2:trunc(ih/2)*2",  # yuv420p không nhận cạnh lẻ
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-ar",
+        "48000",
+        "-movflags",
+        "+faststart",
+        str(staging),
+    ]
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=get_subprocess_env(),
+    )
+    if res.returncode != 0 or not staging.exists() or staging.stat().st_size < 4096:
+        staging.unlink(missing_ok=True)
+        raise RuntimeError(f"Không thể đồng bộ video sang H.264: {(res.stderr or '')[-400:]}")
+    staging.replace(target)
+    return True
 
 
 def generate_thumbnail(video_path: Path, thumb_path: Path) -> Optional[Path]:
@@ -253,20 +320,23 @@ def _extract_aweme_id(final_url: str) -> Optional[str]:
 
 
 def _find_play_urls_in_obj(obj) -> list[str]:
-    urls: list[str] = []
+    h264_urls: list[str] = []
+    other_urls: list[str] = []
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k in ("play_addr", "play_addr_h264", "play_addr_lowbr") and isinstance(v, dict):
+            if k in ("play_addr_h264", "play_addr", "play_addr_lowbr") and isinstance(v, dict):
                 u_list = v.get("url_list") or []
+                target = h264_urls if k == "play_addr_h264" else other_urls
                 for u in u_list:
                     if isinstance(u, str) and u.startswith("http"):
-                        urls.append(u)
+                        target.append(u)
             else:
-                urls.extend(_find_play_urls_in_obj(v))
+                sub = _find_play_urls_in_obj(v)
+                other_urls.extend(sub)
     elif isinstance(obj, list):
         for item in obj:
-            urls.extend(_find_play_urls_in_obj(item))
-    return urls
+            other_urls.extend(_find_play_urls_in_obj(item))
+    return h264_urls + other_urls
 
 
 def _resolve_douyin_direct(url: str, output_mp4: Path, log: Callable[[str], None]) -> tuple[bool, str, Optional[str]]:
@@ -454,6 +524,7 @@ def download_video_from_url(
             "Gợi ý: Hãy nạp file cookies.txt trong Cài đặt hoặc tải MP4 trực tiếp từ máy."
         )
 
+    ensure_browser_compatible_h264(output_mp4, log=log)
     meta = probe_media(output_mp4)
     thumb = generate_thumbnail(output_mp4, project_dir / "thumb.jpg")
     return {
@@ -469,6 +540,7 @@ def import_local_video_file(src_path: Path, project_dir: Path) -> dict:
     output_mp4 = project_dir / "source.mp4"
     if src_path.suffix.lower() == ".mp4":
         shutil.copyfile(src_path, output_mp4)
+        ensure_browser_compatible_h264(output_mp4)
     else:
         cmd = [
             "ffmpeg",

@@ -38,6 +38,16 @@ TRANSLATION_STYLE_PRESETS: dict[str, dict[str, str]] = {
         "third_female": "cô ấy",
         "person_noun": "người",
     },
+    "friends": {
+        "label": "Bạn bè (Tôi · Cậu · Anh ta)",
+        "first_person": "tôi",
+        "first_plural": "chúng ta",
+        "second_person": "cậu",
+        "second_plural": "các cậu",
+        "third_male": "anh ta",
+        "third_female": "cô ấy",
+        "person_noun": "người",
+    },
     "dramatic": {
         "label": "Kịch tính / Thuyết minh (Tôi · Ngươi · Hắn · Kẻ)",
         "first_person": "tôi",
