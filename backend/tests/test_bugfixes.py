@@ -1206,7 +1206,23 @@ def test_one_blocked_line_does_not_spoil_the_translation_of_the_others(monkeypat
     assert to_google == ["s13"]
     assert [s.vi_text for s in out] == ["Câu nóng" if s.id == "s13" else f"Câu {s.id[1:]} đây" for s in out]
     assert "never censor" in asked[0] and len(asked) <= 20
-    assert translator._has_untranslated_source("Đồ ***", "混蛋", "vi")
+
+
+def test_masked_ai_lines_are_asked_again_but_real_dialogue_is_kept(monkeypatch):
+    for hidden in ("Đồ ***", "Đồ kh*n", "Đồ [bíp]", "Đ.m nó", "vl thật", "I cannot translate this"):
+        assert translator._is_censored(hidden), hidden
+    for plain in ("Đồ khốn nạn!", "Mẹ kiếp, cút đi!", "Đi đường này.", "Vlad đến rồi.", "3 * 4 = 12", "Che ô đi."):
+        assert not translator._is_censored(plain), plain
+
+    monkeypatch.setattr(translator, "load_settings", lambda: {"translation_provider": "gemini", "gemini_api_key": "k"})
+    replies = iter([{"a": "Đồ kh*n!", "b": "Tôi không thể dịch câu này."}, {"a": "Đồ khốn!"}, {}])
+    monkeypatch.setattr(translator, "_translate_batch_gemini", lambda *a, **k: next(replies))
+    monkeypatch.setattr(translator, "_translate_batch_google_free", lambda *a, **k: {"b": "Tôi không thể dịch câu này."})
+    segs = _lines("x", [(0, 3, "混蛋"), (3.2, 6, "这句话我没法翻译")])
+    for s, i in zip(segs, "ab"):
+        s.id = i
+    out = translator.translate_segments(segs, source_language="zh")
+    assert [s.vi_text for s in out] == ["Đồ khốn!", "Tôi không thể dịch câu này."]
 
 
 def test_blocked_clip_is_left_to_whisper_and_the_others_keep_their_words(monkeypatch, tmp_path):

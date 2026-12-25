@@ -1060,6 +1060,7 @@ test('one blocked line does not spoil the translation of the others', async () =
   const { translateSegmentsMobile } = await import('../src/mobile/mobileTranslator.js?blocked=1')
   const segments = Array.from({ length: 30 }, (_, i) => ({ id: `s${i}`, start: i * 3, end: i * 3 + 2.8, source_text: i === 12 ? '禁句' : `第${i}句话` }))
   const toGoogle = []
+  const masked = { 3: 'Đồ ***', 20: 'Đồ kh*n', 22: 'Đồ [bíp]', 24: 'Đ.m nó' } // lần đầu AI che chữ, hỏi lại mới viết đủ
   let calls = 0
   const out = await translateSegmentsMobile({
     segments,
@@ -1076,7 +1077,11 @@ test('one blocked line does not spoil the translation of the others', async () =
       const prompt = JSON.parse(text).contents[0].parts[0].text
       assert.match(prompt, /never censor/)
       if (prompt.includes('禁句')) return geminiBlocked
-      return geminiReply([...prompt.matchAll(/"t":"第(\d+)句话","translate":true/g)].map((m) => ({ id: Number(m[1]), vi_text: m[1] === '3' && calls < 4 ? 'Đồ ***' : `Câu số ${m[1]}` })))
+      return geminiReply([...prompt.matchAll(/"t":"第(\d+)句话","translate":true/g)].map((m) => {
+        const hidden = masked[m[1]]
+        delete masked[m[1]]
+        return { id: Number(m[1]), vi_text: hidden || `Câu số ${m[1]}` }
+      }))
     },
   })
   assert.ok(out.every((s, i) => (i === 12 ? /câu nóng/i.test(s.vi_text) : s.vi_text === `Câu số ${i}`)), JSON.stringify(out.map((s) => s.vi_text)))
@@ -1118,4 +1123,21 @@ test('a blocked clip goes to the on-device listener, the clips around it keep th
   } finally {
     globalThis.Worker = RealWorker
   }
+})
+
+test('masked words are caught, but a real line saying "I cannot translate" is never left empty', async () => {
+  const { isCensored, translateSegmentsMobile } = await import('../src/mobile/mobileTranslator.js?masked=1')
+  for (const hidden of ['Đồ ***', 'Đồ kh*n', 'Đồ [bíp]', 'Đ.m nó', 'vl thật', 'I cannot translate this']) assert.ok(isCensored(hidden), hidden)
+  for (const plain of ['Đồ khốn nạn!', 'Mẹ kiếp, cút đi!', 'Đi đường này.', 'Vlad đến rồi.', '3 * 4 = 12', 'Che ô đi.']) assert.ok(!isCensored(plain), plain)
+
+  const out = await translateSegmentsMobile({
+    segments: [{ id: 'a', start: 0, end: 3, source_text: '这句话我没法翻译' }],
+    sourceLanguage: 'zh',
+    settings: { gemini_api_key: 'k' },
+    nativeHttp: async ({ url }) =>
+      url.includes('translate.googleapis')
+        ? { status: 200, text: JSON.stringify([[['Tôi không thể dịch câu này.']]]) }
+        : geminiReply([{ id: 0, vi_text: 'Tôi không thể dịch câu này.' }]),
+  })
+  assert.equal(out[0].vi_text, 'Tôi không thể dịch câu này.')
 })

@@ -1721,11 +1721,17 @@ function lineLanguage(text, videoLang) {
   return !own || (own === 'zh' && videoLang === 'ja') ? videoLang : own
 }
 
-/** Câu dịch hỏng: còn sót chữ gốc, trả lại nguyên câu gốc, che chữ bằng *** hoặc AI từ chối. */
+const CENSORED_RE =
+  /\*{2,}|\p{L}\*|\*\p{L}|[■█●○]{2,}|_{2,}|[[(（【]\s*(?:bíp|beep|bleep|censored|(?:đã |bị )?che|nhạy cảm)\s*[\])）】]|(?<![\p{L}\p{N}])(?:đ\.\s?m|đm|đ[ck]m|v[ck]?l|clgt)(?![\p{L}\p{N}])|không thể dịch|(?:can't|cannot) translate/iu
+
+/** AI che chữ (***, đ*t, [bíp], đ.m) hoặc từ chối. Chỉ xét câu của AI: lời thoại thật cũng có thể là "tôi không thể dịch". */
+export function isCensored(out) {
+  return CENSORED_RE.test(String(out || ''))
+}
+
+/** Câu dịch hỏng: còn sót chữ gốc hoặc trả lại nguyên câu gốc. */
 export function isBadTranslation(out, src, tgt) {
   if (!String(out || '').trim()) return true
-  if (/\*{2,}/.test(out) && !src.includes('*')) return true // bị che chữ
-  if (/không thể dịch|(?:can't|cannot) translate/i.test(out)) return true // AI từ chối
   if (tgt === 'vi' || tgt === 'en') return CJK_DETECT_RE.test(out)
   if (tgt === 'zh') return KANA_RE.test(out)
   return bareText(out).length >= 5 && bareText(out) === bareText(src) && detectTextLanguage(src) !== tgt
@@ -2001,7 +2007,7 @@ export async function translateSegmentsMobile({
         `4. ${pronounGuide}\n` +
         `5. ${naturalGuide}\n` +
         `6. Say only what the line says: never add ideas, never skip a line, never move content to another id. When one sentence runs over several lines, translate it as a whole, then share it out over those same ids in natural word order.\n` +
-        `7. Film dialogue can be coarse, violent or intimate. Translate it faithfully at the same strength, in words people really say; never censor with ***, soften, skip or comment on it.\n` +
+        `7. Film dialogue can be coarse, violent or intimate. Translate all of it in full, at the same strength: a crude or explicit word becomes the equally crude everyday word, never a euphemism. Write every word out: never censor (***, đ*t, đ.m, [beep]), soften, skip or comment. If the source itself masks a word (*, X, ○), write the word it clearly stands for.\n` +
         (sourceGuide ? `8. ${sourceGuide}\n` : '') +
         `Context: ${eff.context_note}\n` +
         `Return ONLY a JSON array for translate=true items: [{"id":0,"vi_text":"..."}]\n` +
@@ -2018,7 +2024,7 @@ export async function translateSegmentsMobile({
       const got = {}
       for (const it of items) {
         const seg = segments[Number(it?.id)]
-        if (seg && batchIdSet.has(seg.id) && !isBadTranslation(it.vi_text, seg.source_text, tgt)) {
+        if (seg && batchIdSet.has(seg.id) && !isCensored(it.vi_text) && !isBadTranslation(it.vi_text, seg.source_text, tgt)) {
           got[seg.id] = String(it.vi_text).trim()
         }
       }
@@ -2063,7 +2069,7 @@ export async function translateSegmentsMobile({
           askProviders(
             `You are a film dubbing timing editor. Each "text" (${tgt.toUpperCase()}) is too long to be spoken in its time slot: it has "now" ${
               tgt === 'ja' || tgt === 'zh' ? 'characters' : 'syllable-words'
-            }, the limit is "max".\nRewrite it within "max", keeping the full meaning of "source", the same forms of address and a natural spoken tone. Do not just cut words off the end.\nReturn ONLY a JSON array: [{"id":0,"vi_text":"..."}]\nItems:\n${JSON.stringify(group)}`
+            }, the limit is "max".\nRewrite it within "max", keeping the full meaning of "source", the same forms of address and a natural spoken tone. Keep crude or intimate words as strong as they are, written in full. Do not just cut words off the end.\nReturn ONLY a JSON array: [{"id":0,"vi_text":"..."}]\nItems:\n${JSON.stringify(group)}`
           )
             .then(extractJsonArray)
             .catch(() => [])
@@ -2152,7 +2158,7 @@ export async function translateSegmentsMobile({
       const text = shorter[id]
       const units = countTargetUnits(text, tgt)
       // Ngắn hụt dưới nửa trần là cắt mất ý, giữ câu cũ
-      if (!text || units >= now || units < 0.5 * over.find((o) => o.id === id).max || isBadTranslation(text, seg.source_text, tgt)) continue
+      if (!text || units >= now || units < 0.5 * over.find((o) => o.id === id).max || isCensored(text) || isBadTranslation(text, seg.source_text, tgt)) continue
       mappedSegments[id] = { ...seg, vi_text: tgt === 'vi' && forcePronouns ? polishViLineMobile(text, eff, false, seg.source_text) : text }
       changed = true
     }

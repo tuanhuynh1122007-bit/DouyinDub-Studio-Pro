@@ -249,8 +249,9 @@ def _source_guide(spoken: str, target_language: str) -> str:
     rules = (
         "\nSay only what each line says: never add ideas, never skip a line, never move content to another id. "
         "When one sentence runs over several lines, translate it as a whole, then share it out over those same ids in natural word order."
-        "\nFilm dialogue can be coarse, violent or intimate. Translate it faithfully at the same strength, in words people really say; "
-        "never censor with ***, soften, skip or comment on it."
+        "\nFilm dialogue can be coarse, violent or intimate. Translate all of it in full, at the same strength: "
+        "a crude or explicit word becomes the equally crude everyday word, never a euphemism. Write every word out: never censor "
+        "(***, đ*t, đ.m, [beep]), soften, skip or comment. If the source itself masks a word (*, X, ○), write the word it clearly stands for."
     )
     if spoken == "ja":
         rules += (
@@ -646,10 +647,22 @@ def _unmask_glossary_terms(text: str, tokens: dict[str, str]) -> str:
     return out
 
 
+_CENSORED_RE = re.compile(
+    r"\*{2,}|[^\W\d_]\*|\*[^\W\d_]|[■█●○]{2,}|_{2,}"
+    r"|[\[(（【]\s*(?:bíp|beep|bleep|censored|(?:đã |bị )?che|nhạy cảm)\s*[\])）】]"
+    r"|(?<!\w)(?:đ\.\s?m|đm|đ[ck]m|v[ck]?l|clgt)(?!\w)"
+    r"|không thể dịch|(?:can't|cannot) translate",
+    re.IGNORECASE,
+)
+
+
+def _is_censored(out_text: str) -> bool:
+    """AI che chữ (***, đ*t, [bíp], đ.m) hoặc từ chối. Chỉ xét câu của AI: lời thoại thật cũng có thể là "tôi không thể dịch".
+    Giống isCensored ở bản điện thoại."""
+    return bool(_CENSORED_RE.search(out_text or ""))
+
+
 def _has_untranslated_source(out_text: str, src_text: str, target_language: str) -> bool:
-    """Câu dịch hỏng: còn sót chữ gốc, che chữ bằng *** hoặc AI từ chối. Giống isBadTranslation ở bản điện thoại."""
-    if ("**" in out_text and "*" not in src_text) or re.search(r"không thể dịch|(?:can't|cannot) translate", out_text, re.IGNORECASE):
-        return True
     tgt = (target_language or "vi").lower()
     if tgt in ("ja", "zh"):
         # Japanese/Chinese outputs naturally contain CJK characters
@@ -952,7 +965,8 @@ def _condense_overbudget_llm(
         f"You are a film dubbing timing editor for {lang_name}.\n"
         "Each item below is too long for the actor's actual speaking slot (duration_sec): "
         "it has current_units words/characters, cut at least current_units - max_units of them.\n"
-        "Rewrite 'current_text' so it fits <= max_units (words for VI/EN, characters for JA/ZH) while keeping 100% of the core meaning, natural spoken tone, and emotional punch.\n"
+        "Rewrite 'current_text' so it fits <= max_units (words for VI/EN, characters for JA/ZH) while keeping 100% of the core meaning, natural spoken tone, and emotional punch. "
+        "Keep crude or intimate words as strong as they are, written in full.\n"
         f"{pronoun_rule}"
         "Return ONLY a valid JSON array: [{\"id\": \"...\", \"vi_text\": \"...\"}].\n\n"
         f"Items:\n{json.dumps(over_items, ensure_ascii=False)}"
@@ -1124,7 +1138,9 @@ def translate_segments(
             got = {
                 s.id: res[s.id]
                 for s in missing
-                if (res.get(s.id) or "").strip() and not _has_untranslated_source(res[s.id], s.source_text, tgt_lang)
+                if (res.get(s.id) or "").strip()
+                and not _has_untranslated_source(res[s.id], s.source_text, tgt_lang)
+                and not (provider in ("gemini", "openai") and _is_censored(res[s.id]))
             }
             stuck = not got
             if stuck and turn >= 2:
@@ -1263,6 +1279,7 @@ def translate_segments(
             if (
                 cand_units
                 and not _has_untranslated_source(cand, seg_u.source_text, tgt_lang)
+                and not _is_censored(cand)
                 and cand_units < item["current_units"]
             ):
                 seg_u.vi_text = cand
