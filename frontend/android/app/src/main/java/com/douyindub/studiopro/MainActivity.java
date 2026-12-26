@@ -1,6 +1,7 @@
 package com.douyindub.studiopro;
 
 import android.os.Bundle;
+import android.net.Uri;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -62,7 +63,7 @@ public class MainActivity extends BridgeActivity {
             if (path == null || !path.startsWith(FILE_PREFIX)) {
                 return super.shouldInterceptRequest(view, request);
             }
-            String absPath = path.substring(Bridge.CAPACITOR_FILE_START.length());
+            String absPath = Uri.decode(path.substring(Bridge.CAPACITOR_FILE_START.length()));
             File file = resolveAllowedLocalFile(absPath);
             if (file == null || !file.exists() || !file.isFile()) {
                 return new WebResourceResponse(
@@ -124,16 +125,37 @@ public class MainActivity extends BridgeActivity {
 
         private File resolveAllowedLocalFile(String absPath) {
             try {
-                File candidate = new File(absPath).getCanonicalFile();
-                String candPath = candidate.getPath();
                 File filesRoot = getFilesDir().getCanonicalFile();
                 File cacheRoot = getCacheDir().getCanonicalFile();
+                File extFiles = getExternalFilesDir(null);
+                File extRoot = extFiles != null ? extFiles.getCanonicalFile() : null;
+
+                File candidate = new File(absPath).getCanonicalFile();
+                if (!candidate.exists()) {
+                    int projIdx = absPath.replace('\\', '/').indexOf("/projects/");
+                    if (projIdx >= 0) {
+                        String relSub = absPath.replace('\\', '/').substring(projIdx + 1);
+                        File remapped = new File(filesRoot, relSub).getCanonicalFile();
+                        if (remapped.exists()) {
+                            candidate = remapped;
+                        }
+                    }
+                }
+                if ((!candidate.exists() || candidate.length() < 8192L)
+                        && "playable_h264.mp4".equalsIgnoreCase(candidate.getName())
+                        && candidate.getParentFile() != null) {
+                    File fallbackSrc = new File(candidate.getParentFile(), "source.mp4").getCanonicalFile();
+                    if (fallbackSrc.exists() && fallbackSrc.length() > 0) {
+                        candidate = fallbackSrc;
+                    }
+                }
+
+                String candPath = candidate.getPath();
                 if (candPath.startsWith(filesRoot.getPath() + File.separator)
                         || candPath.startsWith(cacheRoot.getPath() + File.separator)) {
                     return candidate;
                 }
-                File extFiles = getExternalFilesDir(null);
-                if (extFiles != null && candPath.startsWith(extFiles.getCanonicalFile().getPath() + File.separator)) {
+                if (extRoot != null && candPath.startsWith(extRoot.getPath() + File.separator)) {
                     return candidate;
                 }
             } catch (IOException ignored) {

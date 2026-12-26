@@ -103,8 +103,11 @@ export default function VideoCanvas({
   const [compatSyncMsg, setCompatSyncMsg] = useState('')
   const [sourceNonce, setSourceNonce] = useState(1)
   const [videoResetKey, setVideoResetKey] = useState(0)
+  const [useInProcessUrl, setUseInProcessUrl] = useState(false)
   const recoverAttemptRef = useRef(false)
   const frozenHealStepRef = useRef(0)
+  const errorHealStepRef = useRef(0)
+  const lastErrorCodeRef = useRef(0)
   const pendingAutoResumeRef = useRef(null)
   const compatBusyRef = useRef(false)
   // Trạng thái mới nhất cho việc chạy nền kéo dài hàng phút (chuyển mã H.264)
@@ -166,8 +169,11 @@ export default function VideoCanvas({
     setIsPlaying(false)
     setPlaybackError('')
     setCompatSyncMsg('')
+    setUseInProcessUrl(false)
     recoverAttemptRef.current = false
     frozenHealStepRef.current = 0
+    errorHealStepRef.current = 0
+    lastErrorCodeRef.current = 0
     pendingAutoResumeRef.current = null
     compatBusyRef.current = false
     videoRef.current?.pause()
@@ -466,6 +472,55 @@ export default function VideoCanvas({
     wakeVideoDecoder()
   }, [isVisible, wakeVideoDecoder])
 
+  const runCompatTranscode = useCallback(
+    async (resumeAt = null, force = true) => {
+      const pid = viewRef.current.projectId
+      if (!pid || compatBusyRef.current || typeof api.ensurePlayableVideo !== 'function') return
+      compatBusyRef.current = true
+      const stillOpen = () => viewRef.current.projectId === pid
+      videoRef.current?.pause()
+      dubAudioRef.current?.pause()
+      setIsPlaying(false)
+      setPlaybackError('')
+      setCompatSyncMsg('Đang chuyển định dạng video sang chuẩn H.264/AAC tương thích cho máy...')
+      try {
+        const res = await api.ensurePlayableVideo(pid, {
+          force,
+          onProgress: (pct, msg) => {
+            if (stillOpen()) {
+              setCompatSyncMsg(msg || `Đang đồng bộ chuẩn hình H.264/AAC (${pct}%)...`)
+            }
+          },
+        })
+        if (!stillOpen()) return
+        if (typeof res?.playable === 'string') {
+          onProjectUpdated?.((p) =>
+            p?.id === pid ? { ...p, _native_paths: { ...(p._native_paths || {}), playable: res.playable } } : p
+          )
+        } else if (res?.project) {
+          onProjectUpdated?.(res.project)
+        }
+        setCompatSyncMsg('')
+        setPlaybackError('')
+        setSourceNonce((n) => n + 1)
+        if (typeof resumeAt === 'number' && Number.isFinite(resumeAt) && viewRef.current.previewMode === 'live') {
+          pendingAutoResumeRef.current = resumeAt
+        }
+        setVideoResetKey((k) => k + 1)
+      } catch (err) {
+        if (stillOpen()) {
+          setCompatSyncMsg('')
+          setPlaybackError(
+            `Không giải mã được định dạng video này (${err?.message || 'mã 4'}). Hãy thử chọn file MP4 chuẩn H.264.`
+          )
+        }
+      } finally {
+        if (stillOpen()) compatBusyRef.current = false
+      }
+    },
+    [onProjectUpdated]
+  )
+
   // Real-time Watchdog against "chỉ chạy mỗi chữ" (audio/clock & subtitles advancing while 0 video frames decode/render)
   useEffect(() => {
     if (!isPlaying || !project?.id || previewMode !== 'live') return
@@ -551,46 +606,7 @@ export default function VideoCanvas({
       // Tier 2: Source video uses unsupported WebView codec (e.g. ByteVC1 hev1 / 10-bit HEVC / 4K profile) -> Hardware H.264 sync
       if (frozenHealStepRef.current <= 1 && typeof api.ensurePlayableVideo === 'function') {
         frozenHealStepRef.current = 2
-        compatBusyRef.current = true
-        // setIsPlaying(false) bên dưới dọn effect này ngay, nên phần sau chỉ được dựa vào dự án đang mở
-        const pid = project.id
-        const stillOpen = () => viewRef.current.projectId === pid
-        curV.pause()
-        dubAudioRef.current?.pause()
-        setIsPlaying(false)
-        setCompatSyncMsg('Đang đồng bộ chuẩn hình H.264 tương thích cho máy...')
-        try {
-          const res = await api.ensurePlayableVideo(pid, {
-            force: true,
-            onProgress: (pct, msg) => {
-              if (stillOpen()) {
-                setCompatSyncMsg(msg || `Đang đồng bộ chuẩn hình H.264 (${pct}%)...`)
-              }
-            },
-          })
-          if (!stillOpen()) return
-          // Chỉ ghép đường dẫn bản phát được: người dùng có thể vừa sửa phụ đề trong lúc chờ
-          if (res?.playable) {
-            onProjectUpdated?.((p) =>
-              p?.id === pid ? { ...p, _native_paths: { ...(p._native_paths || {}), playable: res.playable } } : p
-            )
-          }
-          setCompatSyncMsg('')
-          setSourceNonce((n) => n + 1)
-          if (viewRef.current.previewMode === 'live') {
-            pendingAutoResumeRef.current = resumeAt
-            setVideoResetKey((k) => k + 1)
-          }
-        } catch (err) {
-          if (stillOpen()) {
-            setCompatSyncMsg('')
-            setPlaybackError(
-              `Không giải mã được luồng hình của video này (${err?.message || 'codec'}). Hãy bấm "Tải lại" hoặc dùng file MP4 H.264.`
-            )
-          }
-        } finally {
-          if (stillOpen()) compatBusyRef.current = false
-        }
+        await runCompatTranscode(resumeAt)
       }
     }
 
@@ -621,7 +637,7 @@ export default function VideoCanvas({
       cancelFrameCallback()
       document.removeEventListener('visibilitychange', arm)
     }
-  }, [isPlaying, project?.id, videoResetKey, previewMode, hasDubPreview, onProjectUpdated])
+  }, [isPlaying, project?.id, videoResetKey, previewMode, hasDubPreview, runCompatTranscode])
 
   // Pre-index segments by ID once per edit (O(1) lookup instead of scanning 5,000+ items 15x/sec)
   const segmentById = useMemo(() => {
@@ -1140,7 +1156,11 @@ export default function VideoCanvas({
 
   const videoSrc =
     previewMode === 'output' && hasOutput
-      ? mediaUrls.outputVideo(project.id, false, mediaVersion)
+      ? useInProcessUrl && typeof mediaUrls.outputVideoInProcess === 'function'
+        ? mediaUrls.outputVideoInProcess(project.id, mediaVersion)
+        : mediaUrls.outputVideo(project.id, false, mediaVersion)
+      : useInProcessUrl && typeof mediaUrls.sourceVideoInProcess === 'function'
+      ? mediaUrls.sourceVideoInProcess(project.id, sourceNonce)
       : mediaUrls.sourceVideo(project.id, sourceNonce)
 
   const scaleFactor = stageSize.height / Math.max(1, project.height || 1920)
@@ -1336,6 +1356,7 @@ export default function VideoCanvas({
             onLoadedData={(e) => {
               setPlaybackError('')
               recoverAttemptRef.current = false
+              lastErrorCodeRef.current = 0
               const resumeAt = pendingAutoResumeRef.current
               if (resumeAt !== null) {
                 pendingAutoResumeRef.current = null
@@ -1370,11 +1391,45 @@ export default function VideoCanvas({
               }
             }}
             onError={() => {
-              if (!videoSrc) return
+              if (!videoSrc || compatBusyRef.current) return
               const v = videoRef.current
               const code = v?.error?.code || 0
+              const wasPlaying = isPlaying
+              const resumeAt = wasPlaying ? (v?.currentTime || currentTime || 0) : null
+              lastErrorCodeRef.current = code
               setIsPlaying(false)
               dubAudioRef.current?.pause()
+
+              // Bước 1 (<30ms): Nếu cổng loopback http://127.0.0.1 bị chặn bởi VPN / PNA / tường lửa (gây mã 4 hoặc mã 2),
+              // tự chuyển sang luồng nội bộ cùng-origin https://localhost/_capacitor_file_/ ngay lập tức!
+              if (
+                api.isStandalone &&
+                !useInProcessUrl &&
+                typeof mediaUrls.sourceVideoInProcess === 'function'
+              ) {
+                errorHealStepRef.current = 1
+                pendingAutoResumeRef.current = resumeAt
+                setUseInProcessUrl(true)
+                setSourceNonce((n) => n + 1)
+                setVideoResetKey((k) => k + 1)
+                return
+              }
+
+              // Bước 2: Lỗi mã 4 (MEDIA_ERR_SRC_NOT_SUPPORTED) hoặc mã 3 (MEDIA_ERR_DECODE) do container/codec
+              // (HEVC 10-bit / ByteVC1 hev1 / MKV / MOV / âm thanh AC3-Opus-MP3) -> tự chuyển sang H.264/AAC phần cứng!
+              if (
+                previewMode === 'live' &&
+                errorHealStepRef.current < 3 &&
+                (code === 4 || code === 3 || code === 0) &&
+                typeof api.ensurePlayableVideo === 'function'
+              ) {
+                // Lượt đầu để máy tự xét: video H.264 chuẩn chỉ cần nạp lại, đừng bắt chờ chuyển mã hàng phút.
+                // Số lượt không tính lại khi video lên hình, nếu không file hỏng giữa chừng sẽ chuyển mã mãi.
+                errorHealStepRef.current = Math.max(2, errorHealStepRef.current + 1)
+                runCompatTranscode(resumeAt, errorHealStepRef.current === 3)
+                return
+              }
+
               if (v && !recoverAttemptRef.current) {
                 recoverAttemptRef.current = true
                 const t = v.currentTime || currentTime || 0
@@ -1429,7 +1484,11 @@ export default function VideoCanvas({
             <audio
               ref={dubAudioRef}
               crossOrigin="anonymous" // trên APK tiếng đến từ http://127.0.0.1 (khác origin): thiếu CORS thì Web Audio phát ra câm
-              src={mediaUrls.dubPreview(project.id, mediaVersion)}
+              src={
+                useInProcessUrl && typeof mediaUrls.dubPreviewInProcess === 'function'
+                  ? mediaUrls.dubPreviewInProcess(project.id, mediaVersion)
+                  : mediaUrls.dubPreview(project.id, mediaVersion)
+              }
               preload="auto"
               className="hidden"
             />
@@ -1618,9 +1677,19 @@ export default function VideoCanvas({
             <button
               type="button"
               onClick={() => {
+                const prevCode = lastErrorCodeRef.current
                 recoverAttemptRef.current = false
                 frozenHealStepRef.current = 0
+                errorHealStepRef.current = 0
                 setPlaybackError('')
+                if (
+                  previewMode === 'live' &&
+                  (prevCode === 4 || prevCode === 3) &&
+                  typeof api.ensurePlayableVideo === 'function'
+                ) {
+                  runCompatTranscode(currentTime)
+                  return
+                }
                 pendingAutoResumeRef.current = currentTime
                 setSourceNonce((n) => n + 1)
                 setVideoResetKey((k) => k + 1)

@@ -1729,9 +1729,11 @@ export function isCensored(out) {
   return CENSORED_RE.test(String(out || ''))
 }
 
-/** Câu dịch hỏng: còn sót chữ gốc hoặc trả lại nguyên câu gốc. */
+/** Câu dịch hỏng: không có lời, còn sót chữ gốc hoặc trả lại nguyên câu gốc. */
 export function isBadTranslation(out, src, tgt) {
   if (!String(out || '').trim()) return true
+  // AI hay trả "..." cho câu nó đã gộp vào câu bên cạnh: nhận thì câu đó câm mà không ai biết
+  if (!bareText(out)) return Boolean(bareText(src))
   if (tgt === 'vi' || tgt === 'en') return CJK_DETECT_RE.test(out)
   if (tgt === 'zh') return KANA_RE.test(out)
   return bareText(out).length >= 5 && bareText(out) === bareText(src) && detectTextLanguage(src) !== tgt

@@ -1141,3 +1141,41 @@ test('masked words are caught, but a real line saying "I cannot translate" is ne
   })
   assert.equal(out[0].vi_text, 'Tôi không thể dịch câu này.')
 })
+
+test('VideoCanvas auto-recovers from MEDIA_ERR_SRC_NOT_SUPPORTED (code 4) via in-process stream failover and H.264/AAC sync', () => {
+  const vcSrc = srcFile('components/VideoCanvas.jsx')
+  const seSrc = srcFile('mobile/standaloneEngine.js')
+
+  // 1. Standalone engine exposes same-origin in-process fallback URL & native metadata probe fallback
+  assert.match(seSrc, /sourceVideoInProcess/)
+  assert.match(seSrc, /probeMediaFileNative/)
+
+  // 2. VideoCanvas onError switches to in-process stream first, then triggers hardware H.264/AAC sync on code 4 / code 3
+  const errIdx = vcSrc.indexOf('onError={() => {')
+  assert.ok(errIdx > 0)
+  const errBlock = vcSrc.slice(errIdx, errIdx + 2400)
+  assert.match(errBlock, /setUseInProcessUrl\(true\)/)
+  assert.match(errBlock, /code === 4 \|\| code === 3/)
+  assert.match(errBlock, /runCompatTranscode\(/)
+})
+
+
+test('a line the AI answers with only "..." is asked again instead of staying silent', async () => {
+  const { translateSegmentsMobile } = await import('../src/mobile/mobileTranslator.js?dots=1')
+  let calls = 0
+  const failed = []
+  const out = await translateSegmentsMobile({
+    segments: ['你怎么现在才来', '……', '我等了你三个小时'].map((source_text, i) => ({ id: `s${i}`, start: i * 3, end: i * 3 + 2.5, source_text })),
+    sourceLanguage: 'zh',
+    settings: { gemini_api_key: 'k' },
+    failed,
+    nativeHttp: async () => geminiReply([0, 1, 2].map((id) => ({ id, vi_text: calls++ < 3 || id === 1 ? '...' : `Câu số ${id}` }))),
+  })
+  assert.deepEqual(out.map((s) => s.vi_text), ['Câu số 0', '...', 'Câu số 2'])
+  assert.deepEqual(failed, [])
+})
+
+test('a converted video that will not play is thrown away, not handed back again', () => {
+  const block = srcFile('mobile/standaloneEngine.js').split('async ensurePlayableVideo(')[1].split('async saveProject(')[0]
+  assert.ok(block.indexOf('deleteAppPath') > 0 && block.indexOf('deleteAppPath') < block.indexOf('ensurePlayableVideoNative({'))
+})

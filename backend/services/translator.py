@@ -663,6 +663,9 @@ def _is_censored(out_text: str) -> bool:
 
 
 def _has_untranslated_source(out_text: str, src_text: str, target_language: str) -> bool:
+    # AI hay trả "..." cho câu nó đã gộp vào câu bên cạnh: nhận thì câu đó câm mà không ai biết
+    if re.search(r"[^\W_]", src_text or "") and not re.search(r"[^\W_]", out_text or ""):
+        return True
     tgt = (target_language or "vi").lower()
     if tgt in ("ja", "zh"):
         # Japanese/Chinese outputs naturally contain CJK characters

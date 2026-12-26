@@ -147,11 +147,12 @@ async function idbGetAll(storeName) {
   })
 }
 
-function toWebViewUrl(absPath, version = '') {
+function toWebViewUrl(absPath, version = '', preferInProcess = false) {
   if (!absPath) return ''
-  if (localMediaServer?.url && localMediaServer?.token) {
+  if (!preferInProcess && localMediaServer?.url && localMediaServer?.token) {
+    const cleanName = String(absPath).replace(/\\/g, '/').split('/').pop() || 'media.mp4'
     const vPart = version ? `&v=${encodeURIComponent(String(version))}` : ''
-    return `${localMediaServer.url}/media?token=${localMediaServer.token}&path=${encodeURIComponent(absPath)}${vPart}`
+    return `${localMediaServer.url}/media/${encodeURIComponent(cleanName)}?token=${localMediaServer.token}&path=${encodeURIComponent(absPath)}${vPart}`
   }
   const converted = Capacitor.convertFileSrc(absPath)
   if (!version) return converted
@@ -347,17 +348,34 @@ async function probeVideoAndCreateThumbnail(projectId, absVideoPath) {
   video.preload = 'metadata'
   video.src = videoUrl
 
-  await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('Hết thời gian đọc thông tin video.')), 15000)
-    video.onloadedmetadata = () => {
-      clearTimeout(t)
-      resolve()
+  try {
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('Hết thời gian đọc thông tin video.')), 15000)
+      video.onloadedmetadata = () => {
+        clearTimeout(t)
+        resolve()
+      }
+      video.onerror = () => {
+        clearTimeout(t)
+        reject(new Error('Định dạng video không hợp lệ hoặc bị hỏng.'))
+      }
+    })
+  } catch (webProbeErr) {
+    // Fallback sang MediaMetadataRetriever phần cứng nếu video HEVC/hev1/MKV hoặc bị VPN chặn 127.0.0.1 trên WebView
+    if (typeof NativeStudio.probeMediaFileNative === 'function') {
+      const nativeMeta = await NativeStudio.probeMediaFileNative({
+        srcRelPath: `projects/${projectId}/source.mp4`,
+        thumbRelPath: `projects/${projectId}/thumb.jpg`,
+      })
+      return {
+        width: nativeMeta?.width || 1080,
+        height: nativeMeta?.height || 1920,
+        duration: nativeMeta?.duration || 10,
+        thumbAbsPath: nativeMeta?.thumbPath || '',
+      }
     }
-    video.onerror = () => {
-      clearTimeout(t)
-      reject(new Error('Định dạng video không hợp lệ hoặc bị hỏng.'))
-    }
-  })
+    throw webProbeErr
+  }
 
   const width = video.videoWidth || 1080
   const height = video.videoHeight || 1920
@@ -747,11 +765,17 @@ async function rebuildDubPreviewMobile(project) {
 export const standaloneMediaUrls = {
   sourceVideo: (id, v = '') => {
     const entry = mediaRegistry.get(id)
-    return toWebViewUrl(entry?.playable || entry?.source, v)
+    return toWebViewUrl(entry?.playable || entry?.source, v, false)
   },
-  dubPreview: (id, v = '') => toWebViewUrl(mediaRegistry.get(id)?.dub, v),
+  sourceVideoInProcess: (id, v = '') => {
+    const entry = mediaRegistry.get(id)
+    return toWebViewUrl(entry?.playable || entry?.source, v, true)
+  },
+  dubPreview: (id, v = '') => toWebViewUrl(mediaRegistry.get(id)?.dub, v, false),
+  dubPreviewInProcess: (id, v = '') => toWebViewUrl(mediaRegistry.get(id)?.dub, v, true),
   segmentAudio: (id, segId, v = '') => toWebViewUrl(mediaRegistry.get(id)?.segs?.[segId], v),
-  outputVideo: (id, _download = false, v = '') => toWebViewUrl(mediaRegistry.get(id)?.output, v),
+  outputVideo: (id, _download = false, v = '') => toWebViewUrl(mediaRegistry.get(id)?.output, v, false),
+  outputVideoInProcess: (id, v = '') => toWebViewUrl(mediaRegistry.get(id)?.output, v, true),
   thumbnail: (id) => toWebViewUrl(mediaRegistry.get(id)?.thumb, ''),
 }
 
@@ -825,9 +849,13 @@ export const standaloneApi = {
   },
 
   async ensurePlayableVideo(id, { force = false, onProgress = null } = {}) {
-    await standaloneApi.getProject(id)
+    const opened = await standaloneApi.getProject(id)
     if (typeof NativeStudio.ensurePlayableVideoNative !== 'function') {
       return { playable: '', transcoded: false }
+    }
+    // Chỉ được gọi khi video không phát được: đã có bản chuyển mã thì chính bản đó hỏng, phải bỏ đi làm lại
+    if (opened._native_paths?.playable) {
+      await NativeStudio.deleteAppPath({ relPath: `projects/${id}/playable_h264.mp4` }).catch(() => {})
     }
     let listenerHandle = null
     try {
@@ -843,13 +871,13 @@ export const standaloneApi = {
         dstRelPath: `projects/${id}/playable_h264.mp4`,
         force: Boolean(force),
       })
-      if (res?.path && res.isDistinctFile) {
-        // Chuyển mã mất hàng phút: đọc lại bản mới nhất rồi mới ghi, không đè lên chỉnh sửa vừa lưu
-        const proj = await standaloneApi.getProject(id)
-        await saveProjectMobile({ ...proj, _native_paths: { ...(proj._native_paths || {}), playable: res.path } })
-        return { playable: res.path, transcoded: Boolean(res.transcoded) }
+      const playable = res?.isDistinctFile ? res.path : ''
+      // Chuyển mã mất hàng phút: đọc lại bản mới nhất rồi mới ghi, không đè lên chỉnh sửa vừa lưu
+      const proj = await standaloneApi.getProject(id)
+      if (playable !== (proj._native_paths?.playable || '')) {
+        await saveProjectMobile({ ...proj, _native_paths: { ...(proj._native_paths || {}), playable } })
       }
-      return { playable: '', transcoded: false }
+      return { playable, transcoded: Boolean(res?.transcoded) }
     } finally {
       if (listenerHandle && typeof listenerHandle.remove === 'function') {
         await listenerHandle.remove().catch(() => {})

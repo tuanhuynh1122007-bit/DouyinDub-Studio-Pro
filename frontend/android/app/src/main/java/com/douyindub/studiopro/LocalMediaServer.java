@@ -122,7 +122,9 @@ public final class LocalMediaServer {
             String rawTarget = reqParts[1].trim();
 
             if ("OPTIONS".equals(method)) {
-                writeStatusAndHeaders(rawOut, "204 No Content", "text/plain", 0L, null);
+                Map<String, String> pna = new HashMap<>();
+                pna.put("Access-Control-Allow-Private-Network", "true");
+                writeStatusAndHeaders(rawOut, "204 No Content", "text/plain", 0L, pna);
                 rawOut.flush();
                 return;
             }
@@ -288,8 +290,9 @@ public final class LocalMediaServer {
         sb.append("Cache-Control: private, max-age=3600\r\n");
         sb.append("Connection: close\r\n");
         sb.append("Access-Control-Allow-Origin: *\r\n");
+        sb.append("Access-Control-Allow-Private-Network: true\r\n");
         sb.append("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n");
-        sb.append("Access-Control-Allow-Headers: Range, If-Range, Content-Type\r\n");
+        sb.append("Access-Control-Allow-Headers: Range, If-Range, Content-Type, Access-Control-Request-Private-Network\r\n");
         sb.append("Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length, ETag\r\n");
         if (extra != null) {
             for (Map.Entry<String, String> e : extra.entrySet()) {
@@ -302,19 +305,40 @@ public final class LocalMediaServer {
 
     private File resolveAllowedFile(String absPath) {
         try {
-            File candidate = new File(absPath).getCanonicalFile();
-            String candPath = candidate.getPath();
             File filesRoot = appContext.getFilesDir().getCanonicalFile();
             File cacheRoot = appContext.getCacheDir().getCanonicalFile();
+            File extFiles = appContext.getExternalFilesDir(null);
+            File extRoot = extFiles != null ? extFiles.getCanonicalFile() : null;
+
+            File candidate = new File(absPath).getCanonicalFile();
+            // Nếu đường dẫn cũ sau khi cập nhật app/đổi userId không khớp, tự ánh xạ lại về filesDir/projects/...
+            if (!candidate.exists()) {
+                int projIdx = absPath.replace('\\', '/').indexOf("/projects/");
+                if (projIdx >= 0) {
+                    String relSub = absPath.replace('\\', '/').substring(projIdx + 1);
+                    File remapped = new File(filesRoot, relSub).getCanonicalFile();
+                    if (remapped.exists()) {
+                        candidate = remapped;
+                    }
+                }
+            }
+            // Nếu bản playable_h264.mp4 cũ bị thiếu hoặc hỏng (< 8KB), tự rơi về source.mp4 để không báo 404 (mã 4)
+            if ((!candidate.exists() || candidate.length() < 8192L)
+                    && "playable_h264.mp4".equalsIgnoreCase(candidate.getName())
+                    && candidate.getParentFile() != null) {
+                File fallbackSrc = new File(candidate.getParentFile(), "source.mp4").getCanonicalFile();
+                if (fallbackSrc.exists() && fallbackSrc.length() > 0) {
+                    candidate = fallbackSrc;
+                }
+            }
+
+            String candPath = candidate.getPath();
             if (candPath.startsWith(filesRoot.getPath() + File.separator)
                     || candPath.startsWith(cacheRoot.getPath() + File.separator)) {
                 return candidate;
             }
-            File extFiles = appContext.getExternalFilesDir(null);
-            if (extFiles != null) {
-                if (candPath.startsWith(extFiles.getCanonicalFile().getPath() + File.separator)) {
-                    return candidate;
-                }
+            if (extRoot != null && candPath.startsWith(extRoot.getPath() + File.separator)) {
+                return candidate;
             }
         } catch (IOException ignored) {
         }

@@ -227,6 +227,66 @@ public class NativeStudioPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void probeMediaFileNative(PluginCall call) {
+        runSafe(call, () -> {
+            MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+            try {
+                String srcRelPath = call.getString("srcRelPath", "");
+                String thumbRelPath = call.getString("thumbRelPath", "");
+                File srcFile = resolveSafeFile(srcRelPath, false);
+                if (!srcFile.exists()) {
+                    call.reject("Không tìm thấy video: " + srcRelPath);
+                    return;
+                }
+                mmr.setDataSource(srcFile.getAbsolutePath());
+                String wStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+                String hStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+                String rotStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
+                String durStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                String audStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO);
+
+                int rawW = wStr != null ? Integer.parseInt(wStr.trim()) : 1080;
+                int rawH = hStr != null ? Integer.parseInt(hStr.trim()) : 1920;
+                int rot = rotStr != null ? Integer.parseInt(rotStr.trim()) : 0;
+                int width = (rot == 90 || rot == 270 || rot == -90 || rot == -270) ? rawH : rawW;
+                int height = (rot == 90 || rot == 270 || rot == -90 || rot == -270) ? rawW : rawH;
+                double durationSec = durStr != null ? Math.max(0.5, Long.parseLong(durStr.trim()) / 1000.0) : 10.0;
+                boolean hasAudio = audStr == null || "yes".equalsIgnoreCase(audStr.trim()) || "true".equalsIgnoreCase(audStr.trim());
+
+                String thumbAbsPath = "";
+                if (thumbRelPath != null && !thumbRelPath.trim().isEmpty()) {
+                    long seekUs = Math.min(1_000_000L, Math.round(durationSec * 150_000.0));
+                    int thumbW = 320;
+                    int thumbH = Math.max(180, Math.round((thumbW * (float) height) / Math.max(1, width)));
+                    Bitmap bmp = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1
+                            ? mmr.getScaledFrameAtTime(seekUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, thumbW, thumbH)
+                            : mmr.getFrameAtTime(seekUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                    if (bmp != null) {
+                        File thumbFile = resolveSafeFile(thumbRelPath, true);
+                        try (FileOutputStream tfos = new FileOutputStream(thumbFile)) {
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 82, tfos);
+                        }
+                        bmp.recycle();
+                        thumbAbsPath = thumbFile.getAbsolutePath();
+                    }
+                }
+
+                JSObject ret = new JSObject();
+                ret.put("width", width);
+                ret.put("height", height);
+                ret.put("duration", durationSec);
+                ret.put("hasAudio", hasAudio);
+                ret.put("thumbPath", thumbAbsPath);
+                call.resolve(ret);
+            } catch (Exception e) {
+                call.reject("probeMediaFileNative failed: " + e.getMessage(), e);
+            } finally {
+                try { mmr.release(); } catch (Exception ignored) {}
+            }
+        });
+    }
+
+    @PluginMethod
     public void getMediaServerInfo(PluginCall call) {
         LocalMediaServer srv = LocalMediaServer.getInstance(getContext());
         JSObject ret = new JSObject();

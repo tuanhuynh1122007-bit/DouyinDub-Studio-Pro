@@ -4,6 +4,7 @@ import android.graphics.ImageFormat;
 import android.media.Image;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaMuxer;
@@ -48,10 +49,23 @@ public final class NativeVideoCompatConverter {
         }
     }
 
+    private static final int IMAGE_FORMAT_YCBCR_P010 = 54;
+
     private static boolean is10BitAvcProfile(int profile) {
         return profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh10
                 || profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh422
                 || profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh444;
+    }
+
+    private static boolean hasValidMp4FtypHeader(File f) {
+        if (f.length() < 16) return false;
+        byte[] hdr = new byte[12];
+        try (FileInputStream fis = new FileInputStream(f)) {
+            if (fis.read(hdr) < 8) return false;
+            return hdr[4] == 'f' && hdr[5] == 't' && hdr[6] == 'y' && hdr[7] == 'p';
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private static boolean containsHev1TagQuick(File mp4File) {
@@ -148,13 +162,25 @@ public final class NativeVideoCompatConverter {
             throw new IOException("Không tìm thấy luồng hình ảnh trong file video.");
         }
 
-        boolean isStandardAvc = "video/avc".equalsIgnoreCase(videoMime)
+        String audioMime = audioFmt != null ? audioFmt.getString(MediaFormat.KEY_MIME) : null;
+        boolean audioIsMuxableAac = audioFmt != null
+                && "audio/mp4a-latm".equalsIgnoreCase(audioMime)
+                && audioFmt.containsKey("csd-0");
+
+        boolean isStandardAvc = hasValidMp4FtypHeader(srcFile)
+                && "video/avc".equalsIgnoreCase(videoMime)
                 && !is10BitAvcProfile(profile)
                 && Math.max(srcW, srcH) <= 2560
-                && !containsHev1TagQuick(srcFile);
+                && !containsHev1TagQuick(srcFile)
+                && (audioTrack < 0 || audioIsMuxableAac);
 
         if (!forceTranscode && isStandardAvc) {
             return new CompatResult(srcFile, false, videoMime);
+        }
+        // Máy không nhận H.264 10-bit mà vẫn ép giải mã thì ra hình sọc màu, không báo lỗi gì
+        if (is10BitAvcProfile(profile)
+                && new MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(videoFmt) == null) {
+            throw new IOException("Điện thoại này không đọc được video H.264 10-bit");
         }
 
         if (outH264File.getParentFile() != null && !outH264File.getParentFile().exists()) {
@@ -177,6 +203,8 @@ public final class NativeVideoCompatConverter {
 
         MediaExtractor vExtractor = new MediaExtractor();
         MediaExtractor aExtractor = audioTrack >= 0 ? new MediaExtractor() : null;
+        MediaExtractor transAudioExt = null;
+        File transcodedAdtsTemp = null;
         MediaCodec decoder = null;
         MediaCodec encoder = null;
         MediaMuxer muxer = null;
@@ -223,9 +251,37 @@ public final class NativeVideoCompatConverter {
 
             int muxVideoTrack = -1;
             int muxAudioTrack = -1;
-            if (aExtractor != null && audioFmt != null) {
+            MediaFormat muxAudioFmt = null;
+
+            if (audioIsMuxableAac && aExtractor != null) {
                 aExtractor.setDataSource(srcFile.getAbsolutePath());
                 aExtractor.selectTrack(audioTrack);
+                muxAudioFmt = audioFmt;
+            } else if (audioTrack >= 0) {
+                // Audio gốc là MP3 / Opus / Vorbis / PCM / AC3 hoặc MKV/MOV không có csd-0 AAC:
+                // giải mã & nén sang AAC-LC 16kHz chuẩn để MediaMuxer & WebView phát đầy đủ cả hình lẫn tiếng!
+                try {
+                    File tmpPcm = new File(outH264File.getParentFile(), "compat_tmp_16k.pcm");
+                    transcodedAdtsTemp = new File(outH264File.getParentFile(), "compat_tmp_16k.aac");
+                    NativeAudioAnalyzer.ensureDecodedPcm16k(srcFile, tmpPcm, null);
+                    NativeAudioAnalyzer.ensureEncodedAdts16k(tmpPcm, transcodedAdtsTemp, null);
+                    tmpPcm.delete();
+                    if (transcodedAdtsTemp.exists() && transcodedAdtsTemp.length() > 128) {
+                        transAudioExt = new MediaExtractor();
+                        transAudioExt.setDataSource(transcodedAdtsTemp.getAbsolutePath());
+                        for (int ti = 0; ti < transAudioExt.getTrackCount(); ti++) {
+                            MediaFormat tmf = transAudioExt.getTrackFormat(ti);
+                            String tm = tmf.getString(MediaFormat.KEY_MIME);
+                            if (tm != null && tm.startsWith("audio/")) {
+                                transAudioExt.selectTrack(ti);
+                                muxAudioFmt = tmf;
+                                break;
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                    muxAudioFmt = null;
+                }
             }
 
             MediaCodec.BufferInfo decInfo = new MediaCodec.BufferInfo();
@@ -235,6 +291,8 @@ public final class NativeVideoCompatConverter {
             boolean encoderDone = false;
             boolean encoderEosSent = false;
             long pendingPtsUs = 0L;
+            long lastQueuedInPtsUs = -1L;
+            long lastMuxVideoPtsUs = -1L;
             int lastPct = 5;
             long lastActiveNs = System.nanoTime();
 
@@ -308,9 +366,16 @@ public final class NativeVideoCompatConverter {
                         Image decImg = decoder.getOutputImage(pendingDecOutIdx);
                         Image encImg = encoder.getInputImage(encInIdx);
                         int queuedBytes = 0;
-                        if (decImg != null && encImg != null && decImg.getFormat() == ImageFormat.YUV_420_888) {
+                        int decFmtCode = decImg != null ? decImg.getFormat() : -1;
+                        if (decImg != null && encImg != null
+                                && (decFmtCode == ImageFormat.YUV_420_888 || decFmtCode == IMAGE_FORMAT_YCBCR_P010)) {
                             try {
-                                copyYuv420Image(decImg, srcW, srcH, encImg, outW, outH, xLutY, yLutY, xLutC, yLutC);
+                                copyYuv420Image(
+                                        decImg, srcW, srcH,
+                                        encImg, outW, outH,
+                                        xLutY, yLutY, xLutC, yLutC,
+                                        decFmtCode == IMAGE_FORMAT_YCBCR_P010
+                                );
                                 queuedBytes = (outW * outH * 3) / 2;
                             } finally {
                                 decImg.close();
@@ -323,8 +388,15 @@ public final class NativeVideoCompatConverter {
                         decoder.releaseOutputBuffer(pendingDecOutIdx, false);
                         pendingDecOutIdx = -1;
 
+                        long frameStepUs = Math.max(1000L, 1_000_000L / safeFps);
+                        if (queuedBytes > 0) {
+                            if (pendingPtsUs <= lastQueuedInPtsUs) {
+                                pendingPtsUs = lastQueuedInPtsUs + frameStepUs;
+                            }
+                            lastQueuedInPtsUs = pendingPtsUs;
+                        }
                         int flags = decoderDone ? MediaCodec.BUFFER_FLAG_END_OF_STREAM : 0;
-                        encoder.queueInputBuffer(encInIdx, 0, queuedBytes, pendingPtsUs, flags);
+                        encoder.queueInputBuffer(encInIdx, 0, queuedBytes, Math.max(0L, pendingPtsUs), flags);
                         if (decoderDone) encoderEosSent = true;
 
                         if (prog != null && durationUs > 0) {
@@ -353,9 +425,9 @@ public final class NativeVideoCompatConverter {
                     if (encOutIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         if (!muxerStarted) {
                             muxVideoTrack = muxer.addTrack(encoder.getOutputFormat());
-                            if (audioFmt != null) {
+                            if (muxAudioFmt != null) {
                                 try {
-                                    muxAudioTrack = muxer.addTrack(audioFmt);
+                                    muxAudioTrack = muxer.addTrack(muxAudioFmt);
                                 } catch (Exception ignored) {
                                     muxAudioTrack = -1;
                                 }
@@ -372,6 +444,10 @@ public final class NativeVideoCompatConverter {
                             encInfo.size = 0;
                         }
                         if (encInfo.size > 0 && muxerStarted && encBuf != null) {
+                            if (encInfo.presentationTimeUs <= lastMuxVideoPtsUs) {
+                                encInfo.presentationTimeUs = lastMuxVideoPtsUs + 1000L;
+                            }
+                            lastMuxVideoPtsUs = encInfo.presentationTimeUs;
                             encBuf.position(encInfo.offset);
                             encBuf.limit(encInfo.offset + encInfo.size);
                             muxer.writeSampleData(muxVideoTrack, encBuf, encInfo);
@@ -384,24 +460,44 @@ public final class NativeVideoCompatConverter {
                 }
             }
 
-            // 5. Direct 1:1 zero-reencode copy of original audio packets
-            if (muxerStarted && muxAudioTrack >= 0 && aExtractor != null) {
-                if (prog != null) prog.onProgress(95, "Đang ghép nguyên vẹn luồng âm thanh gốc...");
+            // Không đọc được khung nào thì file chỉ có tiếng: báo lỗi, đừng để lại bản hỏng cho lần sau mở nhầm
+            if (lastQueuedInPtsUs < 0) {
+                throw new IOException("Máy không đọc được hình của video này.");
+            }
+
+            // 5. Mux audio packets (either 1:1 original AAC or freshly transcoded AAC-LC)
+            MediaExtractor activeAudioExt = transAudioExt != null ? transAudioExt : aExtractor;
+            if (muxerStarted && muxAudioTrack >= 0 && activeAudioExt != null) {
+                if (prog != null) prog.onProgress(95, "Đang ghép nguyên vẹn luồng âm thanh...");
                 ByteBuffer aBuf = ByteBuffer.allocateDirect(262144);
                 MediaCodec.BufferInfo aInfo = new MediaCodec.BufferInfo();
+                long lastAudioPtsUs = -1L;
                 while (true) {
                     aBuf.clear();
-                    int sz = aExtractor.readSampleData(aBuf, 0);
+                    int sz = activeAudioExt.readSampleData(aBuf, 0);
                     if (sz < 0) break;
+                    long pts = Math.max(0L, activeAudioExt.getSampleTime());
+                    if (pts < lastAudioPtsUs) {
+                        activeAudioExt.advance();
+                        continue;
+                    }
+                    lastAudioPtsUs = pts;
                     aInfo.offset = 0;
                     aInfo.size = sz;
-                    aInfo.presentationTimeUs = Math.max(0L, aExtractor.getSampleTime());
-                    int sampleFlags = aExtractor.getSampleFlags();
+                    aInfo.presentationTimeUs = pts;
+                    int sampleFlags = activeAudioExt.getSampleFlags();
                     aInfo.flags = (sampleFlags & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
                             ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
                     muxer.writeSampleData(muxAudioTrack, aBuf, aInfo);
-                    aExtractor.advance();
+                    activeAudioExt.advance();
                 }
+            }
+            if (transAudioExt != null) {
+                try { transAudioExt.release(); } catch (Exception ignored) {}
+                transAudioExt = null;
+            }
+            if (transcodedAdtsTemp != null && transcodedAdtsTemp.exists()) {
+                transcodedAdtsTemp.delete();
             }
 
             if (muxerStarted) {
@@ -454,6 +550,12 @@ public final class NativeVideoCompatConverter {
             if (aExtractor != null) {
                 try { aExtractor.release(); } catch (Exception ignored) {}
             }
+            if (transAudioExt != null) {
+                try { transAudioExt.release(); } catch (Exception ignored) {}
+            }
+            if (transcodedAdtsTemp != null && transcodedAdtsTemp.exists()) {
+                transcodedAdtsTemp.delete();
+            }
             if (staging.exists()) staging.delete();
         }
     }
@@ -470,19 +572,21 @@ public final class NativeVideoCompatConverter {
             Image src, int srcW, int srcH,
             Image dst, int dstW, int dstH,
             int[] xLutY, int[] yLutY,
-            int[] xLutC, int[] yLutC
+            int[] xLutC, int[] yLutC,
+            boolean srcIsP010
     ) {
         Image.Plane[] sp = src.getPlanes();
         Image.Plane[] dp = dst.getPlanes();
-        copyPlane(sp[0], srcW, srcH, dp[0], dstW, dstH, xLutY, yLutY);
-        copyPlane(sp[1], srcW / 2, srcH / 2, dp[1], dstW / 2, dstH / 2, xLutC, yLutC);
-        copyPlane(sp[2], srcW / 2, srcH / 2, dp[2], dstW / 2, dstH / 2, xLutC, yLutC);
+        copyPlane(sp[0], srcW, srcH, dp[0], dstW, dstH, xLutY, yLutY, srcIsP010);
+        copyPlane(sp[1], srcW / 2, srcH / 2, dp[1], dstW / 2, dstH / 2, xLutC, yLutC, srcIsP010);
+        copyPlane(sp[2], srcW / 2, srcH / 2, dp[2], dstW / 2, dstH / 2, xLutC, yLutC, srcIsP010);
     }
 
     private static void copyPlane(
             Image.Plane sPlane, int sW, int sH,
             Image.Plane dPlane, int dW, int dH,
-            int[] xLut, int[] yLut
+            int[] xLut, int[] yLut,
+            boolean srcIsP010
     ) {
         ByteBuffer sBuf = sPlane.getBuffer();
         ByteBuffer dBuf = dPlane.getBuffer();
@@ -490,11 +594,13 @@ public final class NativeVideoCompatConverter {
         int sPixStride = sPlane.getPixelStride();
         int dRowStride = dPlane.getRowStride();
         int dPixStride = dPlane.getPixelStride();
+        // YCBCR_P010 lưu 16-bit little-endian mỗi mẫu với 10-bit nằm ở phần cao [15:6] -> byte cao (+1) chính là mẫu 8-bit chuẩn!
+        int p010MsbOffset = srcIsP010 ? 1 : 0;
 
         int sCap = sBuf.capacity();
         int dCap = dBuf.capacity();
 
-        if (sW == dW && sH == dH && sPixStride == 1 && dPixStride == 1) {
+        if (!srcIsP010 && sW == dW && sH == dH && sPixStride == 1 && dPixStride == 1) {
             byte[] row = new byte[dW];
             for (int y = 0; y < dH; y++) {
                 int sOff = y * sRowStride;
@@ -515,7 +621,7 @@ public final class NativeVideoCompatConverter {
             int dRow = y * dRowStride;
             for (int x = 0; x < dW; x++) {
                 int sx = xLut[x];
-                int sIdx = sRow + sx * sPixStride;
+                int sIdx = sRow + sx * sPixStride + p010MsbOffset;
                 int dIdx = dRow + x * dPixStride;
                 if (sIdx < sCap && dIdx < dCap) {
                     dBuf.put(dIdx, sBuf.get(sIdx));

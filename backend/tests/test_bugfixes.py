@@ -1225,6 +1225,17 @@ def test_masked_ai_lines_are_asked_again_but_real_dialogue_is_kept(monkeypatch):
     assert [s.vi_text for s in out] == ["Đồ khốn!", "Tôi không thể dịch câu này."]
 
 
+def test_line_answered_with_only_dots_is_asked_again(monkeypatch):
+    monkeypatch.setattr(translator, "load_settings", lambda: {"translation_provider": "gemini", "gemini_api_key": "k"})
+    replies = iter([{"a": "...", "b": "…"}, {"a": "Sao giờ cậu mới tới?"}])
+    monkeypatch.setattr(translator, "_translate_batch_gemini", lambda *a, **k: next(replies))
+    segs = _lines("x", [(0, 3, "你怎么现在才来"), (3.2, 6, "……")])
+    for s, i in zip(segs, "ab"):
+        s.id = i
+    out = translator.translate_segments(segs, source_language="zh")
+    assert [s.vi_text for s in out] == ["Sao giờ cậu mới tới?", "…"]
+
+
 def test_blocked_clip_is_left_to_whisper_and_the_others_keep_their_words(monkeypatch, tmp_path):
     islands = [(i * 3.0, i * 3.0 + 1.5) for i in range(20)]
     calls = []
